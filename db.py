@@ -181,6 +181,10 @@ def insert_item(data: Dict[str, Any]) -> bool:
             data.setdefault("wm_flag", "")
             data.setdefault("fingerprint", "")
             data.setdefault("content_key", "")
+            data.setdefault("content", "")
+            data.setdefault("author_avatar", "")
+            data.setdefault("cover_path", None)
+            data.setdefault("media_type", "")
             cur.execute("""
                 INSERT OR REPLACE INTO items
                 (platform, title, content, author_name, author_avatar, post_date, original_url, local_path, cover_path, media_type, src_tag, wm_flag, fingerprint, content_key)

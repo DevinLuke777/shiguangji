@@ -50,6 +50,41 @@ UA_D = UA_DESKTOP
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 WARN = []
 
+class XhsFatal(RuntimeError):
+    """小红书确定性失败（身份/内容/参数问题），不自动重试"""
+
+class XhsRiskBlocked(RuntimeError):
+    """小红书命中验证墙/风控，需要冷却"""
+
+XHS_MIN_GAP = 30
+XHS_COOLDOWN_S = 1800
+
+def _xhs_state_file(name):
+    return os.path.join(os.path.dirname(QUEUE), name)
+
+def _xhs_cooldown_until():
+    try:
+        return float(open(_xhs_state_file(".xhs_cooldown")).read().strip() or 0)
+    except Exception:
+        return 0.0
+
+def _xhs_last_ts():
+    try:
+        return float(open(_xhs_state_file(".xhs_last")).read().strip() or 0)
+    except Exception:
+        return 0.0
+
+def _xhs_trip_cooldown():
+    try:
+        with open(_xhs_state_file(".xhs_cooldown"), "w") as f:
+            f.write(str(time.time() + XHS_COOLDOWN_S))
+    except Exception:
+        pass
+
+def _xhs_is_wall(text):
+    t = text or ""
+    return "/website-login" in t or "website-login/captcha" in t or "/captcha?" in t
+
 
 def fetch(url, timeout=20, referer=None):
     """HTTP 请求（不走代理）"""
@@ -94,13 +129,38 @@ def download_douyin(url):
                 real = url
     base = os.path.join(MEDIA, "抖音", today())
     os.makedirs(base, exist_ok=True)
+    # 轻解析 auto_save 走 custom_save_path/日期/标题（没有「抖音」这一层），
+    # 落盘也可能在 抖音/日期/ 下（历史行为），两处都盯。
+    root_base = os.path.join(MEDIA, today())
+    watch_dirs = [base, root_base]
     old_untitled = os.path.join(base, "untitled")
     if os.path.isdir(old_untitled):
         try:
             shutil.rmtree(old_untitled)
         except Exception:
             pass
-    pre_names = set(os.listdir(base))
+
+    def _sudo_chown(p):
+        try:
+            subprocess.run(["/usr/bin/sudo", "-n", "chown", "-R",
+                            f"{os.getuid()}:{os.getgid()}", p],
+                           capture_output=True, timeout=30)
+        except Exception:
+            pass
+
+    def _listdir_safe(p):
+        try:
+            return os.listdir(p)
+        except PermissionError:
+            _sudo_chown(p)
+            try:
+                return os.listdir(p)
+            except Exception:
+                return []
+        except OSError:
+            return []
+
+    pre_names = {w: set(_listdir_safe(w)) for w in watch_dirs}
     started = time.time()
     enc = urllib.parse.quote(real, safe="")
     api = f"{LITE_PARSER_URL}/video/share/url/parse?url={enc}"
@@ -120,18 +180,25 @@ def download_douyin(url):
     found = None
     waited = 0
     while waited < 90:
-        now_names = set(os.listdir(base))
-        new = now_names - pre_names
-        stale = [n for n in (now_names & pre_names)
-                 if os.path.isdir(os.path.join(base, n)) and newest_mtime(os.path.join(base, n)) >= started - 3]
-        for name in list(new) + stale:
-            p = os.path.join(base, name)
-            if os.path.isdir(p):
-                files = [f for f in os.listdir(p)]
+        for wd in watch_dirs:
+            now_names = set(_listdir_safe(wd))
+            new = now_names - pre_names[wd]
+            stale = [n for n in (now_names & pre_names[wd])
+                     if os.path.isdir(os.path.join(wd, n))
+                     and newest_mtime(os.path.join(wd, n)) >= started - 3]
+            for name in list(new) + stale:
+                p = os.path.join(wd, name)
+                if not os.path.isdir(p):
+                    continue
+                files = _listdir_safe(p)
                 media_files = [f for f in files if f.lower().endswith((".mp4", ".jpg", ".jpeg", ".png", ".mov"))]
                 if media_files:
+                    if wd == root_base:
+                        _sudo_chown(p)      # 轻解析以 root 写，权限 700，先改属主
                     found = p
                     break
+            if found:
+                break
         if found:
             break
         time.sleep(5)
@@ -183,11 +250,47 @@ def download_douyin(url):
             os.rmdir(found)
         except Exception:
             pass
+    if found and (found.rstrip("/") + "/").startswith(root_base.rstrip("/") + "/"):
+        _sudo_chown(target)   # 从轻解析根目录搬来的文件归 root，统一交回本人
     rel = os.path.join("抖音", today(), final_dir)
     d = os.path.join(MEDIA, rel)
     is_图文 = (not moved_video) and any(f.lower().endswith((".jpg", ".jpeg", ".png")) for f in os.listdir(d))
     gen_thumb(d, final_dir, is_video=not is_图文)
     return rel, title, "抖音", author
+
+
+def _lite_leftovers_to_trash(date_str=None):
+    """轻解析 auto_save 写到 MEDIA/<日期>/<标题>/（没有「平台」这一层）的残留：
+    属主是 lite.parser、库里没引用 → 移到回收目录（绝不 rm）。返回处理条数。"""
+    n = 0
+    try:
+        import pwd
+        from db import get_paths_in_dir
+        from utils import trash_duplicate
+        dstr = date_str or today()
+        root = os.path.join(MEDIA, dstr)
+        if not os.path.isdir(root):
+            return 0
+        refs = get_paths_in_dir(dstr)
+        for name in os.listdir(root):
+            full = os.path.join(root, name)
+            if not os.path.isdir(full):
+                continue
+            try:
+                own = pwd.getpwuid(os.stat(full).st_uid).pw_name
+            except Exception:
+                continue
+            if own != "lite.parser":
+                continue
+            # 库里有任何平台的记录指向这个目录就保留
+            if any(r.endswith("/" + name) for r in refs):
+                continue
+            # 只有 emoji/空壳名的不动（用户手动创建的也可能是 lite.parser 属主？）
+            trash_duplicate(full, "轻解析残留", tag=dstr)
+            n += 1
+    except Exception as e:
+        log.warning(f"轻解析残留清理失败: {e}")
+    return n
 
 
 # ── 小红书 ─────────────────────────────────────────────
@@ -200,6 +303,8 @@ def xhs_expand(url):
         return url, m.group(1), tok.group(1) if tok else None, tm.group(1) if tm else "normal"
     r = _OPENER.open(urllib.request.Request(url, headers={"User-Agent": UA_I}), timeout=15)
     real = r.geturl()
+    if _xhs_is_wall(real):
+        raise XhsRiskBlocked("小红书短链展开命中验证墙")
     m = re.search(r"/discovery/item/([0-9a-fA-F]{24})", real) or \
         re.search(r"/explore/([0-9a-fA-F]{24})", real)
     if not m:
@@ -246,17 +351,26 @@ def _unesc(u):
     return (u or "").replace("\\u002F", "/").replace("\\/", "/")
 
 
-def xhs_note_state(html):
+def xhs_note_state(html, nid=""):
     """解析 window.__INITIAL_STATE__ → noteDetailMap 里的 note dict；失败返回 {}。
     比正则挖字段可靠：能一次拿到 video.media.stream(多编码) + imageList(含 livePhoto)。"""
     m = re.search(r"window\.__INITIAL_STATE__\s*=\s*", html or "")
     if not m:
         return {}
     start = m.end()
-    depth, end = 0, None
+    depth, end, quoted, escaped = 0, None, False, False
     for i in range(start, len(html)):
         c = html[i]
-        if c == "{":
+        if quoted:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == '"':
+                quoted = False
+        elif c == '"':
+            quoted = True
+        elif c == "{":
             depth += 1
         elif c == "}":
             depth -= 1
@@ -266,10 +380,43 @@ def xhs_note_state(html):
     if not end:
         return {}
     try:
-        st = json.loads(html[start:end].replace("undefined", "null"))
+        raw = re.sub(r"new\s+(?:Map|Set)\s*\(\s*\[\s*\]\s*\)", "null", html[start:end]).replace("undefined", "null")
+        st = json.loads(raw)
     except Exception:
         return {}
-    return _xhs_pick_note(st)
+    return _xhs_pick_target(st, nid) if nid else _xhs_pick_note(st)
+
+
+def _xhs_pick_target(st, nid):
+    """Only return a note explicitly bound to the requested ID."""
+    if not re.fullmatch(r"[0-9a-fA-F]{24}", nid or "") or not isinstance(st, dict):
+        return {}
+    target = nid.lower()
+    matches = []
+    def valid(note, key=None):
+        if not isinstance(note, dict):
+            return False
+        ids = [str(note[k]).lower() for k in ("noteId", "note_id", "id") if note.get(k)]
+        return (key is not None or bool(ids)) and all(i == target for i in ids)
+    # A keyed detail map is an explicit binding; conflicting embedded IDs reject it.
+    root = st.get("note")
+    detail = root.get("noteDetailMap") if isinstance(root, dict) else None
+    if isinstance(detail, dict):
+        for key, value in detail.items():
+            if str(key).lower() == target and isinstance(value, dict):
+                note = value.get("note")
+                if valid(note, key):
+                    matches.append(note)
+    nd = st.get("noteData")
+    if isinstance(nd, dict):
+        data = nd.get("data")
+        for note in (data.get("noteData") if isinstance(data, dict) else None, nd.get("note")):
+            if valid(note):
+                matches.append(note)
+    # Conflicting duplicates cannot be resolved safely.
+    if not matches or any(n != matches[0] for n in matches[1:]):
+        return {}
+    return matches[0]
 
 
 def _xhs_pick_note(st):
@@ -349,6 +496,8 @@ def xhs_page_via_browser(nid, tok):
         for u in urls:
             try:
                 page.goto(u, wait_until="domcontentloaded", timeout=45000)
+            except XhsRiskBlocked:
+                raise
             except Exception as e:
                 reason = f"打开页面失败({type(e).__name__})"
                 continue
@@ -364,6 +513,8 @@ def xhs_page_via_browser(nid, tok):
                     cur = page.url or ""
                 except Exception:
                     cur = ""
+                if _xhs_is_wall(cur):
+                    raise XhsRiskBlocked("小红书浏览器渲染命中验证码风控墙")
                 # 已经掉到 404 / 首页说明这条笔记的 token 无效，没必要再等
                 if "/404" in cur or cur.rstrip("/").endswith("/explore") or "/login" in cur:
                     break
@@ -398,6 +549,8 @@ def xhs_get_page(real_url, nid, tok):
             html = _OPENER.open(req, timeout=25).read().decode("utf-8", "ignore")
             if len(html) > 10000 and xhs_has_note(html):
                 return html, nid
+            if _xhs_is_wall(html) or "website-login/captcha" in html:
+                raise XhsRiskBlocked("小红书笔记页命中验证码风控墙")
             if "仅支持在小红书 APP 内查看" in html or "IP at risk" in html:
                 app_only = True
                 break          # 换 UA 也没用，直接上浏览器
@@ -417,10 +570,12 @@ def xhs_get_page(real_url, nid, tok):
 
 
 def xhs_stream_urls(html, nid=""):
-    """视频流候选，按画质/水印优先级排：309(h265 无水印) → 258(h264 无水印)
-    → 未标注(按 h264 当无水印) → 259(带水印)。
-    只认真·视频流：图文/实况笔记里带 livePhoto 的 mp4 是 Live 片段（streamType 19），要排除。"""
-    note = xhs_note_state(html)
+    """仅提取目标笔记结构内的视频流；来源标签不代表水印检测结果。"""
+    if not re.fullmatch(r"[0-9a-fA-F]{24}", nid or ""):
+        return []
+    note = xhs_note_state(html, nid)
+    if not note:
+        return []
     ntype = (note.get("type") or "").lower()
     if ntype and ntype != "video":
         return []          # 图文/实况笔记，走图片+实况路径
@@ -433,17 +588,11 @@ def xhs_stream_urls(html, nid=""):
             u = _unesc((it or {}).get("masterUrl") or (it or {}).get("url") or "")
             if not u:
                 continue
-            tag = "309" if codec in ("h265", "h266", "av1") else ("258" if codec == "h264" else "")
+            # 仅以真实 URL 后缀确定来源，不以编码格式推断水印。
+            tag = ""
             if "_259.mp4" in u:
                 tag = "259"
             cands.append((u, tag))
-    if not cands:
-        for m in re.finditer(r'"masterUrl":"([^"]+)"', html or ""):
-            # 前 600 字符里带 WEB_LIVEPHOTO 的是实况片段，不是视频流
-            ctx = (html or "")[max(0, m.start() - 600):m.start()]
-            if "WEB_LIVEPHOTO" in ctx:
-                continue
-            cands.append((_unesc(m.group(1)), ""))
     seen, out = set(), []
     for u, tag in cands:
         if u.startswith("http://"):
@@ -453,7 +602,7 @@ def xhs_stream_urls(html, nid=""):
         seen.add(u)
         if not tag:
             mt = re.search(r"_(259|258|309)\.mp4", u)
-            tag = mt.group(1) if mt else "258"
+            tag = mt.group(1) if mt else ""
         out.append((u, tag))
     rank = {"309": 0, "258": 1, "": 2, "259": 3}
     out.sort(key=lambda x: rank.get(x[1], 2))
@@ -469,8 +618,7 @@ def xhs_downloader_video(nid, real_url, title, d):
     url = f"https://www.xiaohongshu.com/discovery/item/{nid}"
     if tok:
         url += f"?xsec_source=app_share&xsec_token={tok.group(1)}="
-    work = f"/tmp/xhs_vid_{nid}"
-    shutil.rmtree(work, ignore_errors=True)
+    work = tempfile.mkdtemp(prefix="xhs_vid_")
     try:
         cookie = open(XHS_COOKIE_FILE, encoding="utf-8").read().strip()
         subprocess.run([XHS_VENV, os.path.join(XHS_DIR, "main.py"), "--url", url,
@@ -489,46 +637,156 @@ def xhs_downloader_video(nid, real_url, title, d):
         return False
 
 
-def xhs_download_video(html, nid, title, author, real_url=""):
-    """下视频：先按优先级试页面 JSON/签名接口给出的真实流，逐个候选；
-    全部失败再用 XHS-Downloader（签名接口实现）兜底。"""
-    global SRC_TAG
-    d = os.path.join(MEDIA, "小红书", today(), title)
-    os.makedirs(d, exist_ok=True)
-    dst = os.path.join(d, f"{title}.mp4")
-    cands = xhs_stream_urls(html, nid)
-    errs = []
-    if not cands:
-        errs.append("页面/浏览器 HTML 与 __INITIAL_STATE__ 里都没有 masterUrl")
-    for vurl, tag in cands:
-        try:
-            data = fetch(vurl, timeout=180, referer="https://www.xiaohongshu.com/")
-        except Exception as e:
-            errs.append(f"流{tag}下载失败({type(e).__name__})")
+def xhs_video_candidates(note):
+    """按可信度排序返回 [(tier, tag, [urls], meta)]；tier 0=原片 1=_309/_258 2=可疑流。"""
+    v = note.get("video") or {}
+    exp = float((v.get("capa") or {}).get("duration") or 0) or None
+    out = []
+    key = str((v.get("consumer") or {}).get("originVideoKey") or "").strip()
+    if key and re.fullmatch(r"[\w\-./]+", key):
+        out.append((0, "orig", [f"https://sns-video-bd.xhscdn.com/{key}"], {"dur": exp, "h": 0}))
+    for arr in (((v.get("media") or {}).get("stream")) or {}).values():
+        if not isinstance(arr, list):
             continue
-        if len(data) < 200 * 1024:
-            errs.append(f"流{tag}只有 {len(data)}B")
-            continue
-        with open(dst, "wb") as f:
-            f.write(data)
-        SRC_TAG = tag
-        if tag == "259":
-            WARN.append("平台只提供 259 水印流(无 309/258)，已入库但可能带水印")
-        gen_thumb(d, title, is_video=True)
-        return _xhs_rel(d)
-    # 兜底 1: XHS-Downloader（venv，签名接口）
-    if xhs_downloader_video(nid, real_url, title, d):
-        SRC_TAG = "259"
-        gen_thumb(d, title, is_video=True)
-        return _xhs_rel(d)
-    errs.append("XHS-Downloader 兜底也没下到 mp4")
-    # 兜底 2: xhs_api.py（venv，签名接口 + 浏览器/接口混用）
-    if xhs_api_download(nid, real_url, title, d, video=True):
-        gen_thumb(d, title, is_video=True)
-        return _xhs_rel(d)
-    errs.append("xhs_api.py 兜底也没下到 mp4")
-    raise RuntimeError("小红书视频下载失败：" + "；".join(dict.fromkeys(errs)))
+        for it in arr:
+            if not isinstance(it, dict) or it.get("livePhoto"):
+                continue
+            desc = str(it.get("streamDesc") or "").upper()
+            if "LIVE" in desc:
+                continue
+            urls = []
+            for raw in [it.get("masterUrl")] + list(it.get("backupUrls") or [])[:1]:
+                u = _unesc(raw or "")
+                if u.startswith("http://"):
+                    u = "https://" + u[len("http://"):]
+                if u.startswith("https://") and u not in urls:
+                    urls.append(u)
+            if not urls:
+                continue
+            m = re.search(r"_(309|258|259)\.mp4", urls[0])
+            tag = "wm" if ("WM_" in desc or desc.endswith("_WM")) else (m.group(1) if m else "unk")
+            tier = 1 if tag in ("309", "258") else 2
+            dur = (it.get("duration") or 0) / 1000.0 or exp
+            out.append((tier, tag, urls[:2], {"dur": dur or None, "h": it.get("height") or 0}))
+    out.sort(key=lambda c: (c[0], 1 if c[1] in ("259", "wm") else 0, -(c[3].get("h") or 0)))
+    return out
 
+
+def _fetch_to(url, path, timeout=60):
+    """流式直连下载到 .part 再原子改名，避免大文件占满内存或一次性 read 超时。"""
+    part = path + ".part"
+    req = urllib.request.Request(url, headers={"User-Agent": UA_I, "Referer": "https://www.xiaohongshu.com/"})
+    try:
+        with _OPENER.open(req, timeout=timeout) as r, open(part, "wb") as f:
+            shutil.copyfileobj(r, f, length=1024 * 1024)
+        os.replace(part, path)
+    finally:
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+
+
+def _probe_video(path):
+    r = subprocess.run(["ffprobe", "-v", "quiet", "-show_entries",
+                        "stream=codec_type,width,height:format=duration", "-of", "json",
+                        path], capture_output=True, text=True, timeout=30)
+    data = json.loads(r.stdout or "{}")
+    vs = [s for s in data.get("streams", []) if s.get("codec_type") == "video"]
+    dur = float((data.get("format") or {}).get("duration") or 0)
+    return (vs[0] if vs else None), dur
+
+
+def _xhs_video_ok(path, meta):
+    if not os.path.isfile(path) or os.path.getsize(path) < 200 * 1024:
+        return "文件小于200KB"
+    with open(path, "rb") as f:
+        head = f.read(12)
+    if head[4:8] != b"ftyp":
+        return "非MP4容器"
+    try:
+        vs, dur = _probe_video(path)
+    except Exception:
+        return "ffprobe失败"
+    if not vs or min(vs.get("width") or 0, vs.get("height") or 0) < 240:
+        return "无有效视频流或分辨率过低"
+    exp = meta.get("dur")
+    if exp and abs(dur - exp) > max(2.0, exp * 0.03):
+        return f"时长{dur:.1f}s与期望{exp:.1f}s不符"
+    return ""
+
+
+def _wm_hit(path):
+    try:
+        from wm_detect import detect
+        return bool(detect(path))
+    except Exception as e:
+        log.warning(f"水印形状检测不可用: {e}")
+        return False
+
+
+def xhs_download_video(html, nid, title, author, real_url=""):
+    """优先 originVideoKey 原片，其次 309/258；只有可疑流时标 suspect，绝不静默冒充无水印。"""
+    global SRC_TAG
+    note = xhs_note_state(html, nid) if re.fullmatch(r"[0-9a-fA-F]{24}", nid or "") else {}
+    if not note:
+        raise XhsFatal(f"小红书视频身份无法核验：页面未明确匹配目标笔记 {nid}")
+    if (note.get("type") or "").lower() != "video":
+        raise XhsFatal("目标笔记不是视频笔记(type!=video)，拒绝按主视频下载")
+    cands = xhs_video_candidates(note)
+    if not cands:
+        raise XhsFatal("目标笔记 state 中没有 originVideoKey 或可用视频流")
+    d = os.path.join(MEDIA, "小红书", today(), title)
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    os.mkdir(d)  # 原子创建：同名目录已存在则失败，绝不覆盖旧文件
+    dst = os.path.join(d, f"{title}.mp4")
+    budget, errs, neterr, picked = 4, [], False, None
+    try:
+        for tier, tag, urls, meta in cands:
+            if picked:
+                break
+            for u in urls:
+                if budget <= 0:
+                    break
+                budget -= 1
+                try:
+                    _fetch_to(u, dst)
+                except Exception as e:
+                    errs.append(f"{tag}下载失败({type(e).__name__})")
+                    neterr = True
+                    continue
+                why = _xhs_video_ok(dst, meta)
+                if why:
+                    errs.append(f"{tag}:{why}")
+                    if os.path.exists(dst):
+                        os.remove(dst)
+                    continue
+                picked = (tier, tag)
+                break
+        if not picked:
+            raise (RuntimeError if neterr else XhsFatal)("小红书视频候选全部失败：" + "；".join(errs))
+        tier, tag = picked
+        SRC_TAG = tag
+        if tier == 2:
+            WARN.append(f"⚠️ 未拿到原片/已知无水印流，已用来源不明或可疑流(src_tag={tag})入库并标记疑似水印，请人工核验")
+        elif _wm_hit(dst):
+            SRC_TAG = "wm"
+            WARN.append("⚠️ 水印形状检测命中，已标疑似水印")
+        gen_thumb(d, title, is_video=True)
+        return _xhs_rel(d)
+    except Exception:
+        for p in (dst, dst + ".part"):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        try:
+            os.rmdir(d)  # 仅当目录为空（全是我们清理后的）才删，绝不动已有内容
+        except OSError:
+            pass
+        raise
 
 
 def xhs_api_download(nid, real_url, title, d, video=False):
@@ -567,7 +825,9 @@ def xhs_api_download(nid, real_url, title, d, video=False):
             shutil.move(src, dst)
             got += 1
         if got:
-            SRC_TAG = "orig"
+            SRC_TAG = "" if video else "orig"
+            if video:
+                WARN.append("⚠️ 签名接口视频来源未知，无法确认是否有水印")
             return True
         return False
     except Exception as e:
@@ -615,7 +875,10 @@ def _xhs_state_media(note):
         lp = im.get("livePhoto")
         if isinstance(lp, str) and lp.startswith("http"):
             live = _unesc(lp)
-        out.append((_unesc(url), live))
+        # 原图直链（无水印）：ci.xiaohongshu.com/<fileId>；state 里那些 !h5_1080jpg 带水印
+        fid = im.get("fileId") or ""
+        orig = f"https://ci.xiaohongshu.com/{fid}?imageView2/format/png" if fid else ""
+        out.append((_unesc(url), orig, live))
     return out
 
 
@@ -652,9 +915,10 @@ def xhs_download_images(html, nid, title, author, real_url):
     """图文/实况: 签名接口原图 → 页面 JSON(imageList) 直下 → XHS-Downloader → sns-webpic 兜底。
     Live 图: 配对的 mp4 转成与图同名的 .mov（iPhone 实况格式）"""
     global SRC_TAG
-    SRC_TAG = "orig"
+    SRC_TAG = ""
     d = os.path.join(MEDIA, "小红书", today(), title)
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    os.mkdir(d)  # 同名目录存在则明确失败，不改动既有收藏
 
     # 1) 优先走签名接口（原图 + 实况 Live）
     if xhs_api_download(nid, real_url, title, d):
@@ -667,14 +931,19 @@ def xhs_download_images(html, nid, title, author, real_url):
     pairs = _xhs_state_media(note)
     if pairs:
         ok, live_pairs = 0, []
-        for i, (u, live) in enumerate(pairs, 1):
-            if not u:
-                continue
-            try:
-                data = fetch(u, timeout=90, referer="https://www.xiaohongshu.com/")
-            except Exception:
-                continue
-            if len(data) < 1000:
+        for i, (u, orig, live) in enumerate(pairs, 1):
+            data = None
+            for _cand in (orig, u):
+                if not _cand:
+                    continue
+                try:
+                    _d = fetch(_cand, timeout=90, referer="https://www.xiaohongshu.com/")
+                except Exception:
+                    continue
+                if _d and len(_d) >= 1000:
+                    data = _d
+                    break
+            if not data:
                 continue
             with open(os.path.join(d, f"{title}_{i}{_img_ext(data)}"), "wb") as f:
                 f.write(data)
@@ -704,8 +973,7 @@ def xhs_download_images(html, nid, title, author, real_url):
         if tok:
             url += f"?xsec_source=app_share&xsec_token={tok.group(1)}="
         cookie = open(XHS_COOKIE_FILE, encoding="utf-8").read().strip()
-        work = f"/tmp/xhs_worker_{nid}"
-        shutil.rmtree(work, ignore_errors=True)
+        work = tempfile.mkdtemp(prefix="xhs_worker_")
         try:
             subprocess.run(
                 [XHS_VENV, os.path.join(XHS_DIR, "main.py"),
@@ -731,8 +999,9 @@ def xhs_download_images(html, nid, title, author, real_url):
                 return _xhs_rel(d)
         except Exception:
             pass
-    # 降级: sns-webpic 直抓(带水印)
+    # 降级: sns-webpic 直抓(可能带水印)
     SRC_TAG = "render"
+    WARN.append("⚠️ 图文使用渲染图降级，可能带水印")
     urls = re.findall(r'https?://sns-webpic[^"\\s\\]|\\"\\'']+', html)
     urls = [u for u in urls if "h5_1080" in u or "!nd_prv" in u or "!nd_dft" in u]
     seen, picked = set(), []
@@ -825,7 +1094,9 @@ def download_xiaohongshu(url):
     real, nid, tok, typ = xhs_expand(url)
     html, _ = xhs_get_page(real, nid, tok)
     meta = parse_xhs_meta(html)
-    note = xhs_note_state(html)
+    note = xhs_note_state(html, nid)
+    if not note and (typ == "video" or meta.get("has_video") or '"masterUrl"' in html):
+        raise RuntimeError("小红书视频身份无法核验：页面未明确匹配目标笔记")
     ntype = (note.get("type") or "").lower()
     title = clean_title(meta["title"] or "")
     if not title:
@@ -838,10 +1109,10 @@ def download_xiaohongshu(url):
     has_live = bool(re.search(r'"livePhoto"\s*:\s*true', html or ""))
     if ntype:
         is_video = (ntype == "video")          # state 里的 type 最权威
-    elif has_live:
+    elif has_live or not (typ == "video" or meta["has_video"] or cands):
         is_video = False                       # 实况/图文笔记里的 mp4 只是 Live 片段
     else:
-        is_video = bool(typ == "video" or meta["has_video"] or cands)
+        raise XhsFatal("笔记 state 缺 type 字段，无法排除实况片段，拒绝按视频下载")
     if is_video:
         rel = xhs_download_video(html, nid, title, author, real_url=real)
         return rel, title, "小红书", avatar
@@ -1448,6 +1719,31 @@ def parse_xhs_profile(url: str) -> List[str]:
     raise RuntimeError("小红书主页未解析到笔记（cookie 可能已失效，需要在网页端重新登录后更新 cookie）")
 
 
+def _douyin_pw_cookies() -> List[dict]:
+    """读取已登录抖音 cookie（优先 douyin_cookie.txt，其次轻解析 custom_cookies）转为 Playwright cookie 列表。"""
+    raw = ""
+    fp = os.path.expanduser("~/.hermes/workspace/douyin_cookie.txt")
+    if os.path.isfile(fp):
+        raw = open(fp, encoding="utf-8").read().strip()
+    if "sessionid=" not in raw:
+        try:
+            cfg = json.load(open("/vol1/@appdata/lite.parser/app_config.json", encoding="utf-8"))
+            raw = ((cfg.get("custom_cookies") or {}).get("douyin") or "").strip()
+        except Exception:
+            raw = ""
+    out, seen = [], set()
+    for part in raw.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        out.append({"name": k, "value": v, "domain": ".douyin.com", "path": "/"})
+    return out
+
+
 def parse_douyin_profile(url: str) -> List[str]:
     """抖音主页 → 最新 N 条视频 URL。
 
@@ -1467,6 +1763,12 @@ def parse_douyin_profile(url: str) -> List[str]:
 
     hrefs, title, body = [], "", ""
     with browser_page() as page:
+        _ck = _douyin_pw_cookies()
+        if _ck:
+            try:
+                page.context.add_cookies(_ck)
+            except Exception as e:
+                log.warning(f"抖音主页注入 cookie 失败: {type(e).__name__}")
         def on_resp(r):
             if "aweme/post" not in r.url:
                 return
@@ -1604,6 +1906,49 @@ def process_profile(item):
         log.error(f"主页解析失败 [{platform}] {url}: {e}")
 
 
+_BROWSER_AUDIO_OK = {"aac", "mp3", "opus", "vorbis"}
+
+
+def ensure_browser_audio(rel):
+    """下载后自检音轨：不是浏览器兼容格式（如 PCM/sowt）就只把音频转成 AAC，视频原样复制。失败不阻断入库。"""
+    d = os.path.join(MEDIA, rel)
+    if not os.path.isdir(d):
+        return
+    for fn in os.listdir(d):
+        if fn.startswith("_") or not fn.lower().endswith((".mp4", ".mov", ".m4v")):
+            continue
+        p = os.path.join(d, fn)
+        tmp = None
+        try:
+            pr = subprocess.run(["ffprobe", "-v", "quiet", "-show_entries", "stream=codec_type,codec_name:format=duration", "-of", "json", p],
+                                capture_output=True, timeout=30)
+            info = json.loads((pr.stdout or b"{}").decode("utf-8", "ignore"))
+            audios = [x for x in info.get("streams", []) if x.get("codec_type") == "audio"]
+            if not audios or all((x.get("codec_name") or "").lower() in _BROWSER_AUDIO_OK for x in audios):
+                continue
+            odur = float((info.get("format") or {}).get("duration") or 0)
+            ext = os.path.splitext(p)[1]
+            tmp = p[:-len(ext)] + ".aacfix" + ext
+            r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", p, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                                "-ar", "48000", "-ac", "2", "-movflags", "+faststart", tmp], capture_output=True, timeout=1800)
+            if r.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) < 1024:
+                raise RuntimeError((r.stderr or b"")[-120:].decode("utf-8", "ignore"))
+            p2 = json.loads(subprocess.run(["ffprobe", "-v", "quiet", "-show_entries", "format=duration", "-of", "json", tmp],
+                                           capture_output=True, timeout=30).stdout or b"{}")
+            ndur = float((p2.get("format") or {}).get("duration") or 0)
+            if odur and abs(ndur - odur) > 1.0:
+                raise RuntimeError(f"转码后时长不符 {ndur:.2f} vs {odur:.2f}")
+            os.replace(tmp, p)
+            log.info(f"🔊 音轨已转 AAC（原 {audios[0].get('codec_name')}）: {fn}")
+        except Exception as e:
+            log.warning(f"音轨自检/转码失败（保留原文件）: {fn}: {e}")
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+
+
 def ingest(rel, title, url, platform, author=None, avatar=None, src_tag=None):
     """调用 ingest.py 入库（src_tag 仅用于调用方语义，ingest.py 没有该参数）"""
     args = [PY, INGEST, f"--platform={platform}", f"--url={url}", f"--path={rel}", f"--title={title}"]
@@ -1611,6 +1956,8 @@ def ingest(rel, title, url, platform, author=None, avatar=None, src_tag=None):
         args.append(f"--author={author}")
     if avatar:
         args.append(f"--avatar={avatar}")
+    if platform == "小红书" and src_tag:
+        args.append(f"--src-tag={src_tag}")
     r = subprocess.run(args, capture_output=True, timeout=60)
     out = (r.stdout or b"").decode("utf-8", "ignore")
     err = (r.stderr or b"").decode("utf-8", "ignore")
@@ -1638,26 +1985,14 @@ WM_SCAN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wm_scan.py")
 
 
 def bump_scan_counter():
-    """每成功入库 SCAN_EVERY 条，后台触发一次水印自检"""
-    try:
-        f = os.path.join(MEDIA, ".wm_counter")
-        n = int(open(f).read().strip() or 0) if os.path.isfile(f) else 0
-        n += 1
-        open(f, "w").write(str(n))
-        if n >= SCAN_EVERY:
-            open(f, "w").write("0")
-            py = sys.executable   # 宿主 python3（numpy/PIL 都在）
-            subprocess.Popen([py, WM_SCAN, "--limit", str(SCAN_EVERY)],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
-            log.info(f"水印自检已触发（累计 {SCAN_EVERY} 条）")
-    except Exception as e:
-        log.warning(f"水印自检触发失败: {e}")
+    """水印检测仅由每日定时任务触发，不再随每批入库触发。"""
+    return
 
 
 def process_one(item):
     global SRC_TAG
     SRC_TAG = ""
+    WARN.clear()
     try:
         from ig_downloader import download_instagram, IGNoCookie
     except Exception:  # 模块缺失不影响其他平台
@@ -1709,6 +2044,7 @@ def process_one(item):
             item["status"] = "failed"
             item["message"] = "不支持的平台(支持抖音/小红书/X/微博/TikTok/Instagram)"
             return
+        ensure_browser_audio(rel)
         ingest(rel, title, item.get("original_url") or url, plat,
                author=author or None, avatar=avatar if plat == "小红书" else None,
                src_tag=SRC_TAG)
@@ -1729,6 +2065,17 @@ def process_one(item):
             WARN.clear()
         else:
             item["message"] = "完成"
+    except XhsRiskBlocked as e:
+        _xhs_trip_cooldown()
+        item["status"] = "pending"
+        item["message"] = f"小红书风控冷却30分钟：{str(e)[:60]}"
+        log.warning(f"小红书风控冷却 [{url}]: {e}")
+    except XhsFatal as e:
+        item["status"] = "failed"
+        item["retries"] = 2
+        item["message"] = str(e)[:150]
+        log.error(f"小红书确定性失败不重试 [{url}]: {e}")
+        _notify_failure(url, str(e)[:100])
     except IGNoCookie as e:
         # 缺 cookie 属配置问题，重试无意义：直接 failed
         item["status"] = "failed"
@@ -1776,13 +2123,33 @@ def drain():
     if not q:
         return
 
-    target = next((it for it in q if it.get("status") == "pending"), None)
+    def _is_xhs(it):
+        u = it.get("url") or ""
+        return "xhslink" in u or "xiaohongshu" in u
+    now = time.time()
+    xhs_wait = max(0.0, _xhs_cooldown_until() - now, XHS_MIN_GAP - (now - _xhs_last_ts()))
+    target = next((it for it in q if it.get("status") == "pending"
+                   and not (_is_xhs(it) and xhs_wait > 0)), None)
     if not target:
+        if xhs_wait > 0 and any(it.get("status") == "pending" and _is_xhs(it) for it in q):
+            return
+        # 队列安静时，独立处理疑似水印的隔离重下/验收；不并行用户下载。
+        try:
+            from wm_worker import run_once as _wm_tick
+            _wm_tick()
+        except Exception as e:
+            log.warning(f"水印重下任务异常: {e}")
         return
     # 只改这一条，不再整表回写（否则会覆盖用户/主页展开刚加进来的任务）
     update_item(target["id"], {"status": "processing"})
+    if _is_xhs(target):
+        try:
+            with open(_xhs_state_file(".xhs_last"), "w") as f:
+                f.write(str(time.time()))
+        except Exception:
+            pass
     process_one(target)
-    if target.get("status") == "done":
+    if target.get("status") == "done" and not str(target.get("message", "")).startswith("⚠️"):
         remove_items([target["id"]])
     else:
         update_item(target["id"], {k: target.get(k) for k in (

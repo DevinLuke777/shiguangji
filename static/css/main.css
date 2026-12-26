@@ -57,7 +57,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){.topbar{background:var(--card)}}
 .hrow{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
 .brand{display:flex;align-items:center;gap:10px;text-decoration:none;color:var(--text)}
-.logo{width:32px;height:32px;border-radius:8px;object-fit:cover;box-shadow:0 2px 8px rgba(0,0,0,.15);flex-shrink:0;display:block}
+.logo{width:32px;height:32px;object-fit:contain;flex-shrink:0;display:block}
 .brand-name{font-size:21px;font-weight:700;letter-spacing:-.02em;background:var(--accent-grad);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
 .sbtn{display:flex;align-items:center;justify-content:center;width:36px;height:36px;border:1px solid var(--border);border-radius:50%;background:var(--fill);font-size:16px;cursor:pointer;transition:transform .15s ease,background .15s ease;flex-shrink:0}
 .sbtn:active{transform:scale(.9)}
@@ -213,3 +213,8 @@ body{padding-bottom:96px}
 .bar-stat{height:24px;background:var(--accent-grad);border-radius:6px;min-width:2px;transition:width .5s ease}
 
 @media (prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;transition-duration:.01ms!important}}
+
+.vbtn.dl-btn,.lb-btn{text-decoration:none}
+a.dl-btn{display:inline-block}
+.dl-row{padding:6px 0}
+.lb-tools a.lb-btn{display:inline-block}

@@ -12,6 +12,7 @@ import json
 import time
 import urllib.request
 from datetime import datetime
+from urllib.parse import quote
 from flask import (
     Flask, render_template, request, abort, url_for,
     Response, redirect, jsonify, send_file
@@ -51,7 +52,7 @@ def ensure_db():
 def no_cache(resp):
     """页面禁缓存；媒体/静态文件 10 分钟缓存"""
     p = request.path
-    if p.startswith("/media/") or p.startswith("/avatar/") or p.startswith("/static/"):
+    if p.startswith("/media/") or p.startswith("/avatar/") or p.startswith("/static/") or p.startswith("/download/"):
         resp.headers["Cache-Control"] = "public, max-age=600"
     else:
         resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
@@ -202,6 +203,54 @@ def media(relpath):
     if not os.path.isfile(full):
         abort(404)
     return send_file(full)
+
+
+# ─── 下载（同源附件，浏览器直接存文件）─────────────────
+_DL_NAME_BAD = re.compile(r'[\\/:*?"<>|\r\n\t]')
+
+
+def _dl_filename(item_id, relpath):
+    """生成下载文件名：标题_序号.扩展名，去掉文件系统非法字符"""
+    it = get_item(item_id) or {}
+    title = _DL_NAME_BAD.sub("_", (it.get("title") or "").strip()).strip(" .")[:40] or f"item{item_id}"
+    base = os.path.basename(relpath)
+    ext = os.path.splitext(base)[1].lower() or ".bin"
+    files = [f for f in list_item_files(it.get("local_path", "")) if os.path.splitext(f)[1].lower() == ext]
+    suffix = ""
+    if len(files) > 1:
+        n = [i for i, f in enumerate(files) if os.path.basename(f) == base]
+        suffix = f"_{n[0] + 1}" if n else ""
+    return f"{title}{suffix}{ext}"
+
+
+@app.route("/download/<int:item_id>")
+def download(item_id):
+    """?f=相对媒体根的路径（只允许该条目目录下的文件）"""
+    it = get_item(item_id)
+    if not it:
+        abort(404)
+    relpath = request.args.get("f", "").strip()
+    if not relpath:
+        abort(404)
+    lp = (it.get("local_path") or "").replace("\\", "/").strip("/")
+    norm = relpath.replace("\\", "/").lstrip("/")
+    if lp and not norm.startswith(lp + "/"):
+        abort(403)
+    try:
+        full = safe_media_path(norm)
+    except ValueError:
+        abort(403)
+    if not os.path.isfile(full) or os.path.basename(norm) == "_thumb.jpg":
+        abort(404)
+    fname = _dl_filename(item_id, norm)
+    resp = send_file(full, as_attachment=True, download_name=fname,
+                     conditional=True, max_age=0)
+    # 兜底 ASCII filename（不认 filename*= 的老客户端也不乱码）
+    ext = os.path.splitext(norm)[1].lower() or ".bin"
+    stem = _DL_NAME_BAD.sub("_", os.path.splitext(os.path.basename(norm))[0]).encode("ascii", "ignore").decode().strip(" ._")
+    fallback = (stem or f"item{item_id}") + ext
+    resp.headers["Content-Disposition"] = f'attachment; filename="{fallback}"; filename*=UTF-8''' + "''" + quote(fname, safe="")
+    return resp
 
 
 # ─── 删除 ──────────────────────────────────────────

@@ -201,8 +201,9 @@ def ingest(platform: str, url: str, local_path: str,
         "cover_path": detect_cover_path(local_path),
         "media_type": detect_media_type(local_path),
         "src_tag": src_tag or "",
-        # 309/258 是平台无水印流 -> 直接判 ok；259 是水印流 -> 可疑；其余留空待检测
-        "wm_flag": ("ok" if src_tag in ("309", "258") else ("suspect" if src_tag == "259" else "")),
+        "wm_flag": (("suspect" if src_tag in ("259", "render", "wm", "unk") else "")
+                    if platform == "小红书" else
+                    ("ok" if src_tag in ("309", "258") else ("suspect" if src_tag == "259" else ""))),
     }
     if not row["title"] and local_path:
         row["title"] = os.path.basename(local_path.rstrip("/"))[:100]
@@ -336,13 +337,14 @@ if __name__ == "__main__":
     ap.add_argument("--avatar")
     ap.add_argument("--content")
     ap.add_argument("--date")
+    ap.add_argument("--src-tag", default="")
     ap.add_argument("--scan", action="store_true")
     ap.add_argument("--force", action="store_true", help="重复链接时强制覆盖更新")
     args = ap.parse_args()
     if args.scan:
         scan_and_ingest()
     elif args.platform and args.url:
-        ingest(args.platform, args.url, args.path, args.title, args.author, args.avatar, args.content, args.date, args.force)
+        ingest(args.platform, args.url, args.path, args.title, args.author, args.avatar, args.content, args.date, args.force, args.src_tag)
     else:
         print("用法: python3 ingest.py --platform 抖音 --url <链接> --path <相对路径> [--title ...]")
         print("      python3 ingest.py --scan")

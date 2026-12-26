@@ -46,11 +46,13 @@
           <button class="vbtn" onclick="vSpeed(this)" data-rate="1">1x</button>
           <button class="vbtn" onclick="vLoop(this)">↻ 循环</button>
           <button class="vbtn" onclick="vPiP(this)">⧉ 画中画</button>
+          <a class="vbtn dl-btn" href="{{ url_for('download', item_id=it['id'], f=f) }}">⬇ 下载视频</a>
         </div>
       </div>
       {% endfor %}
       {% if ns.imgs|length == 1 %}
       <img class="single-img" src="{{ url_for('media', relpath=ns.imgs[0]) }}" loading="lazy" onclick="openLb(0)">
+      <div class="dl-row"><a class="vbtn dl-btn" href="{{ url_for('download', item_id=it['id'], f=ns.imgs[0]) }}">⬇ 下载图片</a></div>
       {% elif ns.imgs|length > 1 %}
       <div class="img-grid">
         {% for f in ns.imgs %}
@@ -107,9 +109,11 @@
     <button class="lb-btn" onclick="lbZoom(1.25)">＋ 放大</button>
     <button class="lb-btn" onclick="lbZoom(0.8)">－ 缩小</button>
     <button class="lb-btn" onclick="lbReset()">↺ 重置</button>
+    <a class="lb-btn" id="lbDl" href="#" download>⬇ 下载</a>
   </div>
 </div>
 <script>
+var dlBase="{{ url_for('download', item_id=it['id']) }}?f=";
 var imgs={{ ns.imgs|map('urlencode')|list|tojson }},idx=0,base="{{ url_for('media', relpath='') }}";
 var lbScale=1,lbRot=0;
 function openLb(i){idx=i;lbScale=1;lbRot=0;document.getElementById('lb').classList.add('on');show()}
@@ -118,6 +122,7 @@ function show(){
   img.src=base+imgs[idx];
   img.style.transform='scale('+lbScale+') rotate('+lbRot+'deg)';
   document.getElementById('lbCnt').textContent=(idx+1)+'/'+imgs.length;
+  var dl=document.getElementById('lbDl');if(dl)dl.href=dlBase+imgs[idx];
 }
 function closeLb(e){if(e.target.tagName==='IMG'||e.target.classList.contains('nav')||e.target.classList.contains('lb-btn'))return;document.getElementById('lb').classList.remove('on')}
 function lbStep(e,d){e.stopPropagation();idx=(idx+d+imgs.length)%imgs.length;lbScale=1;lbRot=0;show()}
@@ -127,6 +132,7 @@ function lbReset(){lbScale=1;lbRot=0;show()}
 document.addEventListener('keydown',function(e){
   var lb=document.getElementById('lb');
   if(!lb.classList.contains('on'))return;
+  if(e.target.tagName==='A')return;
   if(e.key==='Escape')lb.classList.remove('on');
   if(e.key==='ArrowLeft')lbStep(e,-1);
   if(e.key==='ArrowRight')lbStep(e,1);

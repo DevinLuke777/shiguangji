@@ -12,7 +12,7 @@
       <form method="post" action="/queue-clear-all" style="display:inline" onsubmit="return confirm('清空整个队列？')"><button class="vbtn">✖️ 全部</button></form>
     </div>
   </div>
-  <p style="color:var(--sub);font-size:13px;margin-bottom:16px">收藏总数: <strong style="color:var(--text)">{{ total }}</strong> · 队列: <strong style="color:var(--text)">{{ q|length }}</strong> · 失败自动保留 1 天</p>
+  <p style="color:var(--sub);font-size:13px;margin-bottom:16px">收藏总数: <strong style="color:var(--text)">{{ total }}</strong> · 队列: <strong style="color:var(--text)">{{ q|length }}</strong> · 失败及成功的警告自动保留 1 天；小红书水印状态长期显示在收藏页</p>
 
   {% if not q %}
   <div style="background:var(--card);border-radius:16px;padding:40px 20px;text-align:center;box-shadow:var(--shadow)">
