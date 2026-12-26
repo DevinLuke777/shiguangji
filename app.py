@@ -32,6 +32,25 @@ from utils import list_item_files, safe_media_path, platform_label, AvatarCache
 from logger import log
 
 app = Flask(__name__)
+
+APP_VERSION = "1.0.0"
+try:
+    _vf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")
+    if os.path.isfile(_vf):
+        APP_VERSION = open(_vf, encoding="utf-8").read().strip() or APP_VERSION
+except Exception:
+    pass
+
+
+@app.context_processor
+def _inject_app_version():
+    return {"app_version": APP_VERSION}
+
+
+@app.route("/api/version")
+def api_version():
+    return {"version": APP_VERSION}
+
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 
 # ─── 缓存 ───────────────────────────────────────────

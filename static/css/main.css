@@ -218,3 +218,5 @@ body{padding-bottom:96px}
 a.dl-btn{display:inline-block}
 .dl-row{padding:6px 0}
 .lb-tools a.lb-btn{display:inline-block}
+
+.app-ver{text-align:center;font-size:12px;opacity:.45;padding:8px 0 6px;user-select:text;letter-spacing:.3px}

@@ -16,6 +16,7 @@
 </head>
 <body>
 {% block content %}{% endblock %}
+<div class="app-ver">拾光集 v{{ app_version }}</div>
 {% block tabbar %}
 <nav class="tabbar">
   <a href="/" class="titem {% if active_tab == 'index' %}on{% endif %}"><span class="tic">🏠</span>浏览</a>

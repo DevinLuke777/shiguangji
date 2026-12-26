@@ -180,3 +180,7 @@ docker-compose.yml
 ## 📄 License
 
 MIT
+
+## 版本
+
+当前版本写在根目录 `VERSION` 文件（语义化 `x.y.z`），页面底部和 `/api/version` 会显示；每次发版在 GitHub 打对应 tag（如 `v1.0.0`）。
