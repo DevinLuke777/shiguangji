@@ -790,3 +790,43 @@ body:not(.imm-body):has(> .detail-page) {
 .entry .imm-go svg,.cover .play svg{width:22px;height:22px;stroke-width:2}
 @media (hover:hover){.entry .imm-go:hover,.cover .play:hover{background:transparent;color:#fff;filter:drop-shadow(0 1px 3px rgba(0,0,0,.75))}}
 .entry .imm-go:focus-visible,.entry .imm-go:active{background:rgba(12,18,21,.35);filter:none;outline-color:#fff}
+
+/* 无脚本时继续显示五项导航 */
+.tabnav-toggle{display:none}
+html.tabnav-ready:not(.tabnav-open) .tabbar{display:none}
+html.tabnav-ready:not(.tabnav-open){scroll-padding-bottom:calc(76px + env(safe-area-inset-bottom))}
+html.tabnav-ready:not(.tabnav-open) body:not(.imm-body){padding-bottom:calc(76px + env(safe-area-inset-bottom))}
+.tabnav-ready .tabnav-toggle{
+  position:fixed;bottom:calc(12px + env(safe-area-inset-bottom));left:50%;
+  transform:translateX(-50%);z-index:105;display:grid;place-items:center;
+  width:48px;height:48px;padding:0;border-radius:50%;border:1px solid var(--border);
+  background:var(--card);color:var(--accent);box-shadow:var(--shadow);cursor:pointer;
+}
+/* 在胶囊右端为收起按钮留位，沿用导航的宽度上限和两侧间距 */
+.tabnav-open .tabbar{border-radius:999px;padding-right:52px}
+.tabnav-open .tabbar .titem{border-radius:999px}
+.tabnav-open .tabnav-toggle{
+  left:calc(50% + min(195px, 50% - 10px) - 28px);
+  bottom:calc(22px + env(safe-area-inset-bottom));z-index:106;
+  width:40px;height:40px;border:0;box-shadow:none;background:var(--fill);
+}
+.tabnav-open .tabnav-toggle svg{display:none}
+.tabnav-open .tabnav-toggle::after{
+  content:'';width:10px;height:10px;border:solid currentColor;border-width:0 2px 2px 0;
+  transform:translateY(-2px) rotate(45deg);
+}
+@media (hover:hover) and (pointer:fine){.tabnav-toggle:hover{filter:brightness(.94)}}
+.tabnav-toggle:active{filter:brightness(.85)}
+
+/* 仅覆盖控件圆角，保留原有热区、内边距和交互状态 */
+#addForm input[type=text],#addForm input[type=url],#sInput,#addForm button,
+.topbar .sbtn,.scancel,.filter-row .chip,.seg,.seg .seg-btn,
+.vbtn,.vbtn.dl-btn,select.vbtn,.rand-next-btn,.fav-btn,.health-refresh,.storage-refresh,
+.lm-retry,.load-more button,.pagination a,.back,.back.imm-btn,
+.mgbar button,.mgbar a,#delBtn,.queue-actions button,.queue-actions [action='/queue-retry'] button,
+.queue-page article .vbtn,.queue-page>p a,.stats-page nav a,.issue-links a,.no-result a,
+.topbar [role=status] a,.live-title .live-save-link,.detail-actions .del-btn,.detail-actions .orig,
+.imm-sound-pill,.imm-act-btn,.imm-car-nav,.imm-empty-btn,.lb-btn,.lb .x,.lb .nav,
+.entry .imm-go,.card-menu-btn,.card-menu [role=menuitem]:not([hidden]){
+  border-radius:999px;
+}

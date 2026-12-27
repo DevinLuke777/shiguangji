@@ -17,6 +17,7 @@
 <body>
 {% macro icon(name) -%}
 {% set paths = {
+'menu':'M4 7h16M4 12h16M4 17h16',
 'browse':'M3 3h7v10H3zM14 3h7v6h-7zM3 17h7v4H3zM14 13h7v8h-7z',
 'queue':'M8 5h13M8 12h13M8 19h13M3 5h1M3 12h1M3 19h1',
 'stats':'M4 20V10h4v10zm6 0V4h4v16zm6 0v-7h4v7z',
@@ -35,6 +36,7 @@
 {% block content %}{% endblock %}
 <div class="app-ver">拾光集 v{{ app_version }}</div>
 {% block tabbar %}
+<button type="button" class="tabnav-toggle" id="tabnavToggle" aria-label="打开导航" aria-expanded="false">{{ icon('menu') }}</button>
 <nav class="tabbar">
   <a href="/" class="titem {% if active_tab == 'index' %}on{% endif %}"><span class="tic">{{ icon('browse') }}</span>浏览</a>
   <a href="/queue" class="titem {% if active_tab == 'queue' %}on{% endif %}"><span class="tic">{{ icon('queue') }}</span>队列</a>
@@ -42,6 +44,41 @@
   <a href="/?mode=manage" class="titem {% if active_tab == 'manage' %}on{% endif %}"><span class="tic">{{ icon('manage') }}</span>管理</a>
   <a href="/history" class="titem {% if active_tab == 'history' %}on{% endif %}"><span class="tic">{{ icon('history') }}</span>历史</a>
 </nav>
+<script>
+(function(){
+  const bar = document.querySelector('.tabbar');
+  const toggle = document.getElementById('tabnavToggle');
+  if (!bar || !toggle) return;
+
+  const root = document.documentElement;
+  let ignoreScrollUntil = 0;
+  function isOpen(){
+    return root.classList.contains('tabnav-open');
+  }
+  function setOpen(open){
+    if (open) ignoreScrollUntil = performance.now() + 300;
+    root.classList.toggle('tabnav-open', open);
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.setAttribute('aria-label', open ? '收起导航' : '打开导航');
+  }
+
+  toggle.addEventListener('click', function(){ setOpen(!isOpen()); });
+  document.addEventListener('click', function(event){
+    if (isOpen() && !toggle.contains(event.target) && !bar.contains(event.target)) setOpen(false);
+  }, true);
+  document.addEventListener('keydown', function(event){
+    if (event.key === 'Escape' && isOpen()) {
+      setOpen(false);
+      toggle.focus({preventScroll:true});
+    }
+  });
+  window.addEventListener('scroll', function(){
+    if (isOpen() && performance.now() >= ignoreScrollUntil) setOpen(false);
+  }, {capture:true, passive:true});
+  window.addEventListener('pagehide', function(){ if (isOpen()) setOpen(false); });
+  root.classList.add('tabnav-ready');
+})();
+</script>
 {% endblock %}
 {% block scripts %}{% endblock %}
 </body>
