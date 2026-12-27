@@ -56,7 +56,7 @@
     return root.classList.contains('tabnav-open');
   }
   function setOpen(open){
-    if (open) ignoreScrollUntil = performance.now() + 300;
+    if (open) { ignoreScrollUntil = performance.now() + 300; root.classList.remove('tabnav-scrolled'); }
     root.classList.toggle('tabnav-open', open);
     toggle.setAttribute('aria-expanded', String(open));
     toggle.setAttribute('aria-label', open ? '收起导航' : '打开导航');
@@ -72,9 +72,20 @@
       toggle.focus({preventScroll:true});
     }
   });
+  let lastY = window.scrollY || 0;
   window.addEventListener('scroll', function(){
-    if (isOpen() && performance.now() >= ignoreScrollUntil) setOpen(false);
+    const y = window.scrollY || window.pageYOffset || 0;
+    if (isOpen()) {
+      if (performance.now() >= ignoreScrollUntil) setOpen(false);
+    } else {
+      if (y > lastY + 6 && y > 100) root.classList.add('tabnav-scrolled');
+      else if (y < lastY - 6 || y <= 40) root.classList.remove('tabnav-scrolled');
+    }
+    lastY = y;
   }, {capture:true, passive:true});
+  document.addEventListener('touchmove', function(){
+    if (isOpen()) setOpen(false);
+  }, {passive:true});
   window.addEventListener('pagehide', function(){ if (isOpen()) setOpen(false); });
   root.classList.add('tabnav-ready');
 })();
