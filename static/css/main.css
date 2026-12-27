@@ -784,3 +784,9 @@ body:not(.imm-body):has(> .detail-page) {
 .entry .imm-go{background:rgba(12,18,21,.38)}
 .entry .imm-go:hover,.entry .imm-go:focus-visible,.entry .imm-go:active{background:var(--accent)}
 .cover .play{background:rgba(12,18,21,.38)}
+
+/* ===== 封面角标去底框：只留图标 + 轻投影 ===== */
+.entry .imm-go,.cover .play{background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none;color:#fff;filter:drop-shadow(0 1px 2px rgba(0,0,0,.6)) drop-shadow(0 0 1px rgba(0,0,0,.5));opacity:.95}
+.entry .imm-go svg,.cover .play svg{width:22px;height:22px;stroke-width:2}
+@media (hover:hover){.entry .imm-go:hover,.cover .play:hover{background:transparent;color:#fff;filter:drop-shadow(0 1px 3px rgba(0,0,0,.75))}}
+.entry .imm-go:focus-visible,.entry .imm-go:active{background:rgba(12,18,21,.35);filter:none;outline-color:#fff}
