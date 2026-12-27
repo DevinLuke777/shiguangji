@@ -149,6 +149,9 @@ python3 download_worker.py --drain     # 手动跑一次队列
 
 ## 🗓️ 更新记录
 
+**2026-12-27**（1.3.8）
+- 底部导航动画按 Apple HIG motion 改：只动 transform/opacity，展开为 iOS 式从底部上滑（0.36s, cubic-bezier(.32,.72,0,1)）+ 圆钮缩小淡出；收起按钮挪进胶囊右端；尊重 prefers-reduced-motion
+
 **2026-12-27**（1.3.7）
 - 底部导航加过渡动画（胶囊/圆钮淡入淡出+位移缩放）；下滑页面时圆钮自动淡出隐藏、上滑出现；打开导航后滑动/touchmove 自动收起
 

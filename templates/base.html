@@ -43,6 +43,7 @@
   <a href="/stats" class="titem {% if active_tab == 'stats' %}on{% endif %}"><span class="tic">{{ icon('stats') }}</span>统计</a>
   <a href="/?mode=manage" class="titem {% if active_tab == 'manage' %}on{% endif %}"><span class="tic">{{ icon('manage') }}</span>管理</a>
   <a href="/history" class="titem {% if active_tab == 'history' %}on{% endif %}"><span class="tic">{{ icon('history') }}</span>历史</a>
+  <button type="button" class="tabclose" id="tabClose" aria-label="收起导航"><span aria-hidden="true"></span></button>
 </nav>
 <script>
 (function(){
@@ -63,6 +64,8 @@
   }
 
   toggle.addEventListener('click', function(){ setOpen(!isOpen()); });
+  const closer = document.getElementById('tabClose');
+  if (closer) closer.addEventListener('click', function(){ setOpen(false); toggle.focus({preventScroll:true}); });
   document.addEventListener('click', function(event){
     if (isOpen() && !toggle.contains(event.target) && !bar.contains(event.target)) setOpen(false);
   }, true);

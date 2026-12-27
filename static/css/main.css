@@ -839,3 +839,36 @@ html.tabnav-ready.tabnav-open .tabbar{opacity:1;visibility:visible;pointer-event
 html.tabnav-ready .tabnav-toggle{transition:transform .3s cubic-bezier(.32,.72,0,1),opacity .22s ease,left .3s cubic-bezier(.32,.72,0,1),bottom .3s cubic-bezier(.32,.72,0,1),width .25s,height .25s,background .2s}
 html.tabnav-ready.tabnav-scrolled:not(.tabnav-open) .tabnav-toggle{transform:translateX(-50%) translateY(26px) scale(.92);opacity:0;pointer-events:none}
 @media (prefers-reduced-motion:reduce){html.tabnav-ready .tabbar,html.tabnav-ready .tabnav-toggle{transition:none}}
+
+/* ===== v1.3.8 底部导航：iOS 式上滑面板 + 圆钮淡出（只动 transform/opacity） ===== */
+html.tabnav-ready:not(.tabnav-open) .tabbar,
+html.tabnav-ready.tabnav-open .tabbar{display:flex}
+html.tabnav-ready .tabbar{
+  opacity:0;visibility:hidden;pointer-events:none;
+  transform:translateX(-50%) translateY(calc(100% + 24px));
+  transition:transform .36s cubic-bezier(.32,.72,0,1),opacity .2s ease,visibility 0s linear .36s;
+}
+html.tabnav-ready.tabnav-open .tabbar{
+  opacity:1;visibility:visible;pointer-events:auto;
+  transform:translateX(-50%) translateY(0);
+  transition:transform .36s cubic-bezier(.32,.72,0,1),opacity .22s ease .04s,visibility 0s;
+}
+html.tabnav-ready .tabnav-toggle{
+  left:50%;bottom:calc(12px + env(safe-area-inset-bottom));width:48px;height:48px;
+  transform:translateX(-50%) scale(1);opacity:1;background:var(--card);border:1px solid var(--border);
+  transition:transform .28s cubic-bezier(.32,.72,0,1),opacity .18s ease;
+}
+html.tabnav-open .tabnav-toggle{transform:translateX(-50%) scale(.55);opacity:0;pointer-events:none}
+html.tabnav-ready.tabnav-scrolled:not(.tabnav-open) .tabnav-toggle{transform:translateX(-50%) translateY(22px) scale(.94);opacity:0;pointer-events:none}
+/* 收起按钮在胶囊右端内部 */
+.tabclose{display:none}
+html.tabnav-ready .tabbar .tabclose{
+  display:grid;place-items:center;flex:none;width:40px;height:40px;margin-left:2px;padding:0;
+  border:0;border-radius:50%;background:var(--fill);color:var(--sub);cursor:pointer;
+}
+html.tabnav-ready .tabbar .tabclose span{
+  width:10px;height:10px;border:solid currentColor;border-width:0 2px 2px 0;
+  transform:translateY(-2px) rotate(45deg);
+}
+@media (hover:hover) and (pointer:fine){html.tabnav-ready .tabbar .tabclose:hover{color:var(--text)}}
+@media (prefers-reduced-motion:reduce){html.tabnav-ready .tabbar,html.tabnav-ready .tabnav-toggle{transition:none}}
