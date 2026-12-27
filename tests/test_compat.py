@@ -109,7 +109,7 @@ class TestCompatCacheKey(unittest.TestCase):
 
     def test_cache_dir_constant_and_path(self):
         expected = os.environ.get("COMPAT_CACHE_DIR") or os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(config.DB_PATH))),
+            os.path.dirname(os.path.abspath(config.DB_PATH)),
             "compat_cache",
         )
         self.assertEqual(utils.COMPAT_CACHE_DIR, expected)
@@ -500,7 +500,7 @@ class TestCompatRoute(unittest.TestCase):
                 self.assertEqual(resp.status_code, 403)
 
     def test_detail_template_compat_hooks(self):
-        tpl_path = os.path.join(BASE_DIR, "templates", "detail.html")
+        tpl_path = os.path.join(os.path.dirname(BASE_DIR), "templates", "detail.html")
         with open(tpl_path, encoding="utf-8") as f:
             html = f.read()
         self.assertGreaterEqual(html.count("data-compat=\"{{ url_for('compat', relpath=f) }}\""), 2)

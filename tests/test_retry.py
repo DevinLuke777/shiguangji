@@ -17,7 +17,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-import worker_part  # noqa: E402
+import download_worker  # noqa: E402
 
 
 class FakeXhsRiskBlocked(RuntimeError):
@@ -126,7 +126,7 @@ class FakeQueueManager:
 
 
 class WorkerRetryTestBase(unittest.TestCase):
-    """隔离注入 worker_part 外部依赖，完全屏蔽网络、磁盘、子进程、入库与通知。"""
+    """隔离注入 download_worker 外部依赖，完全屏蔽网络、磁盘、子进程、入库与通知。"""
 
     def setUp(self):
         self._stack = contextlib.ExitStack()
@@ -215,6 +215,7 @@ class WorkerRetryTestBase(unittest.TestCase):
             IGNoCookie=FakeIGNoCookie,
         )
         fake_qm_mod = types.SimpleNamespace(
+            resolve_drain_gap=lambda item: 0,
             cleanup_queue=self.fake_qm.cleanup_queue,
             claim_next_pending=self.fake_qm.claim_next_pending,
             update_item=self.fake_qm.update_item,
@@ -235,7 +236,7 @@ class WorkerRetryTestBase(unittest.TestCase):
             )
         )
         self._stack.enter_context(
-            mock.patch.object(worker_part.subprocess, "run", self.subprocess_run)
+            mock.patch.object(download_worker.subprocess, "run", self.subprocess_run)
         )
 
         # 拦截 drain 写 .xhs_last 的内置 open，禁止任何真实文件写入
@@ -283,7 +284,7 @@ class WorkerRetryTestBase(unittest.TestCase):
         }
         for attr, val in globals_patch.items():
             self._stack.enter_context(
-                mock.patch.object(worker_part, attr, val, create=True)
+                mock.patch.object(download_worker, attr, val, create=True)
             )
 
     def _fake_wm_run_once(self):
@@ -320,19 +321,19 @@ class TestTransientNetworkRetry(WorkerRetryTestBase):
         self.download_douyin.side_effect = TimeoutError("Read timed out")
         item = self._make_item()
 
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "pending")
         self.assertEqual(item["retries"], 1)
         self.assertIn("(1/2)", item["message"])
         self.assertEqual(self.notifications, [])
 
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "pending")
         self.assertEqual(item["retries"], 2)
         self.assertIn("(2/2)", item["message"])
         self.assertEqual(self.notifications, [])
 
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "failed")
         self.assertEqual(item["retries"], 2)
         self._assert_has_chinese_next_step(item["message"])
@@ -351,7 +352,7 @@ class TestTransientNetworkRetry(WorkerRetryTestBase):
                 self.notifications.clear()
                 self.download_douyin.side_effect = exc
                 item = self._make_item()
-                worker_part.process_one(item)
+                download_worker.process_one(item)
                 self.assertEqual(item["status"], "pending")
                 self.assertEqual(item["retries"], 1)
                 self.assertEqual(self.notifications, [])
@@ -371,7 +372,7 @@ class TestTransientNetworkRetry(WorkerRetryTestBase):
                 self.notifications.clear()
                 self.download_x.side_effect = exc
                 item = self._make_item(url="https://x.com/alice/status/999")
-                worker_part.process_one(item)
+                download_worker.process_one(item)
                 self.assertEqual(item["status"], "pending")
                 self.assertEqual(item["retries"], 1)
                 self.assertEqual(self.notifications, [])
@@ -390,7 +391,7 @@ class TestTransientNetworkRetry(WorkerRetryTestBase):
                 self.notifications.clear()
                 self.download_weibo.side_effect = exc
                 item = self._make_item(url="https://weibo.com/123/AbCd")
-                worker_part.process_one(item)
+                download_worker.process_one(item)
                 self.assertEqual(item["status"], "pending")
                 self.assertEqual(item["retries"], 1)
                 self.assertEqual(self.notifications, [])
@@ -398,7 +399,7 @@ class TestTransientNetworkRetry(WorkerRetryTestBase):
     def test_retries_none_normalized_without_type_error(self):
         self.download_douyin.side_effect = TimeoutError("timed out")
         item = self._make_item(retries=None)
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "pending")
         self.assertEqual(item["retries"], 1)
 
@@ -406,24 +407,29 @@ class TestTransientNetworkRetry(WorkerRetryTestBase):
         self.is_short_url.return_value = True
         self.expand_short_url.side_effect = TimeoutError("connect timed out")
         item = self._make_item(url="https://v.douyin.com/iShort/")
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "pending")
         self.assertEqual(item["retries"], 1)
         self.assertEqual(self.notifications, [])
 
 
 class TestNonRetryableFailures(WorkerRetryTestBase):
-    """非临时网络异常一律不盲目重下，直接 failed 并给中文下一步提示。"""
+    """非临时异常直接失败，已分类错误给出下一步，未知错误保留脱敏摘要。"""
 
     def _assert_immediate_failed(self, exc, url="https://www.douyin.com/video/12345",
-                                 downloader_attr="download_douyin", expected_keywords=()):
+                                 downloader_attr="download_douyin", expected_keywords=(),
+                                 expected_detail=None):
         self.notifications.clear()
         getattr(self, downloader_attr).side_effect = exc
         item = self._make_item(url=url)
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "failed", f"不应自动重试: {exc!r} -> {item}")
         self.assertEqual(item["retries"], 0, f"非重试错误不应增加 retries: {exc!r}")
-        self._assert_has_chinese_next_step(item["message"])
+        if expected_detail is None:
+            self._assert_has_chinese_next_step(item["message"])
+        else:
+            self.assertTrue(item['message'].startswith('下载失败：'))
+            self.assertIn(expected_detail, item['message'])
         self.assertEqual(len(self.notifications), 1)
         for kw in expected_keywords:
             self.assertIn(kw, item["message"], f"缺少关键词 {kw}: {item['message']}")
@@ -509,18 +515,20 @@ class TestNonRetryableFailures(WorkerRetryTestBase):
 
     def test_unknown_and_non_transient_errors_not_retried(self):
         cases = [
-            ValueError("unexpected json schema"),
-            KeyError("aweme_detail"),
-            urllib.error.HTTPError("https://www.douyin.com/video/1", 404, "Not Found", {}, None),
-            ssl.SSLCertVerificationError("certificate verify failed"),
+            (ValueError('unexpected json schema'), 'unexpected json schema'),
+            (KeyError('aweme_detail'), 'aweme_detail'),
+            (urllib.error.HTTPError('https://www.douyin.com/video/1', 404, 'Not Found', {}, None), '404'),
+            (ssl.SSLCertVerificationError('certificate verify failed'), 'certificate verify failed'),
             # URL 里含 502 不得被误判成 HTTP 5xx
-            RuntimeError("解析失败 https://example.com/status/502"),
+            (RuntimeError('解析失败 https://example.com/status/502'), '解析失败 [已脱敏链接]'),
             # 本地队列锁超时不得误判成网络超时
-            TimeoutError("获取队列文件锁超时"),
+            (TimeoutError('获取队列文件锁超时'), '获取队列文件锁超时'),
         ]
-        for exc in cases:
+        for exc, detail in cases:
             with self.subTest(exc=repr(exc)):
-                self._assert_immediate_failed(exc)
+                item = self._assert_immediate_failed(exc, expected_detail=detail)
+                self._assert_no_secrets_leaked(item, ['example.com', 'douyin.com'])
+        self._assert_immediate_failed(RuntimeError())
 
     def test_xhs_fatal_preserves_non_retry_and_sanitizes(self):
         self.download_xiaohongshu.side_effect = FakeXhsFatal(
@@ -529,7 +537,7 @@ class TestNonRetryableFailures(WorkerRetryTestBase):
         item = self._make_item(
             url="https://www.xiaohongshu.com/explore/abc?xsec_token=SECRET_XHS"
         )
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "failed")
         self.assertEqual(item["retries"], 2)
         self._assert_has_chinese_next_step(item["message"])
@@ -545,7 +553,7 @@ class TestPostDownloadAndIngestProtection(WorkerRetryTestBase):
     def test_ensure_browser_audio_timeout_after_download_not_retried(self):
         self.ensure_browser_audio.side_effect = TimeoutError("ffmpeg audio timed out")
         item = self._make_item()
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "failed")
         self.assertEqual(item["retries"], 0)
         self.assertEqual(item["path"], "douyin/2026/dy1")
@@ -564,7 +572,7 @@ class TestPostDownloadAndIngestProtection(WorkerRetryTestBase):
                 self.notifications.clear()
                 self.ingest.side_effect = exc
                 item = self._make_item()
-                worker_part.process_one(item)
+                download_worker.process_one(item)
                 self.assertEqual(item["status"], "failed")
                 self.assertEqual(item["retries"], 0)
                 self.assertEqual(item["path"], "douyin/2026/dy1")
@@ -575,7 +583,7 @@ class TestPostDownloadAndIngestProtection(WorkerRetryTestBase):
     def test_bump_scan_counter_failure_after_ingest_not_retried(self):
         self.bump_scan_counter.side_effect = ConnectionResetError("connection reset")
         item = self._make_item()
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "failed")
         self.assertEqual(item["retries"], 0)
         self.assertIn("入库", item["message"])
@@ -587,7 +595,7 @@ class TestPostDownloadAndIngestProtection(WorkerRetryTestBase):
         err.landed = True
         self.download_douyin.side_effect = err
         item = self._make_item()
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "failed")
         self.assertEqual(item["retries"], 0)
         self.assertIn("落盘", item["message"])
@@ -596,7 +604,7 @@ class TestPostDownloadAndIngestProtection(WorkerRetryTestBase):
     def test_existing_item_path_prevents_blind_auto_retry(self):
         self.download_douyin.side_effect = TimeoutError("read timed out")
         item = self._make_item(path="douyin/2026/already_landed")
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "failed")
         self.assertEqual(item["retries"], 0)
         self.assertIn("落盘", item["message"])
@@ -639,12 +647,12 @@ class TestSecretAndUrlSanitization(WorkerRetryTestBase):
         )
         item = self._make_item(url=self.SENSITIVE_URL)
 
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "pending")
         self._assert_no_secrets_leaked(item, self.FORBIDDEN)
 
-        worker_part.process_one(item)
-        worker_part.process_one(item)
+        download_worker.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "failed")
         self._assert_has_chinese_next_step(item["message"])
         self.assertEqual(len(self.notifications), 1)
@@ -653,7 +661,7 @@ class TestSecretAndUrlSanitization(WorkerRetryTestBase):
     def test_no_leak_on_non_retryable_and_xhs_cooldown(self):
         self.download_xiaohongshu.side_effect = FakeXhsRiskBlocked(self.SENSITIVE_ERR)
         item = self._make_item(url=self.SENSITIVE_URL)
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["status"], "pending")
         self.assertIn("小红书风控冷却30分钟", item["message"])
         self.assertEqual(self.notifications, [])
@@ -664,7 +672,7 @@ class TestSecretAndUrlSanitization(WorkerRetryTestBase):
             "403 Forbidden: " + self.SENSITIVE_ERR
         )
         item2 = self._make_item(id=102, url=self.SENSITIVE_URL)
-        worker_part.process_one(item2)
+        download_worker.process_one(item2)
         self.assertEqual(item2["status"], "failed")
         self._assert_has_chinese_next_step(item2["message"])
         self.assertEqual(len(self.notifications), 1)
@@ -684,8 +692,8 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
 
         # 第一次 drain：小红书触发风控冷却，落回 pending，不记失败通知
         self.download_xiaohongshu.side_effect = FakeXhsRiskBlocked("触发滑动验证")
-        with mock.patch.object(worker_part.time, "time", return_value=1000.0):
-            worker_part.drain()
+        with mock.patch.object(download_worker.time, "time", return_value=1000.0):
+            download_worker.drain()
 
         self.assertEqual(self.xhs_cooldown_trips, 1)
         self.assertEqual(self.notifications, [])
@@ -697,8 +705,8 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
         self.assertTrue(len(self.xhs_last_writes) >= 1)
 
         # 第二次 drain：仍在小红书冷却期内，跨平台绕行领取抖音任务并成功移除
-        with mock.patch.object(worker_part.time, "time", return_value=1100.0):
-            worker_part.drain()
+        with mock.patch.object(download_worker.time, "time", return_value=1100.0):
+            download_worker.drain()
 
         self.assertIsNone(self.fake_qm.get(2))
         self.assertEqual(self.fake_qm.get(1)["status"], "pending")
@@ -707,14 +715,14 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
         self.assertIsNone(self.ingest_calls[-1]["avatar"])
 
         # 第三次 drain：队列仅剩冷却中的小红书任务，不执行 wm_worker
-        with mock.patch.object(worker_part.time, "time", return_value=1200.0):
-            worker_part.drain()
+        with mock.patch.object(download_worker.time, "time", return_value=1200.0):
+            download_worker.drain()
         self.assertEqual(self.wm_ticks, 0)
 
         # 第四次 drain：冷却期结束，小红书恢复执行并传递 author 与 avatar
         self.download_xiaohongshu.side_effect = None
-        with mock.patch.object(worker_part.time, "time", return_value=2100.0):
-            worker_part.drain()
+        with mock.patch.object(download_worker.time, "time", return_value=2100.0):
+            download_worker.drain()
 
         self.assertIsNone(self.fake_qm.get(1))
         self.download_xiaohongshu.assert_called_with(xhs_url, include_author=True)
@@ -729,8 +737,8 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
         ]
         self.download_douyin.side_effect = PermissionError(errno.EACCES, "Permission denied")
 
-        with mock.patch.object(worker_part.time, "time", return_value=1000.0):
-            worker_part.drain()
+        with mock.patch.object(download_worker.time, "time", return_value=1000.0):
+            download_worker.drain()
 
         failed_item = self.fake_qm.get(10)
         self.assertEqual(failed_item["status"], "failed")
@@ -740,8 +748,8 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
         # 人工修复权限后手动重试
         self.assertTrue(self.fake_qm.manual_retry(10))
         self.download_douyin.side_effect = None
-        with mock.patch.object(worker_part.time, "time", return_value=1020.0):
-            worker_part.drain()
+        with mock.patch.object(download_worker.time, "time", return_value=1020.0):
+            download_worker.drain()
 
         self.assertIsNone(self.fake_qm.get(10))
         self.assertTrue(any(c == ("remove_items", [10]) for c in self.fake_qm.calls))
@@ -754,8 +762,8 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
         self.download_douyin.side_effect = TimeoutError("timed out")
 
         for ts in (1000.0, 1020.0, 1040.0):
-            with mock.patch.object(worker_part.time, "time", return_value=ts):
-                worker_part.drain()
+            with mock.patch.object(download_worker.time, "time", return_value=ts):
+                download_worker.drain()
 
         it = self.fake_qm.get(11)
         self.assertEqual(it["status"], "failed")
@@ -763,8 +771,8 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
 
         # 人工重试一次仍超时：不得再自动重回 pending
         self.assertTrue(self.fake_qm.manual_retry(11))
-        with mock.patch.object(worker_part.time, "time", return_value=1060.0):
-            worker_part.drain()
+        with mock.patch.object(download_worker.time, "time", return_value=1060.0):
+            download_worker.drain()
         it = self.fake_qm.get(11)
         self.assertEqual(it["status"], "failed")
         self.assertEqual(it["retries"], 2)
@@ -772,8 +780,8 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
         # 再次人工重试且恢复成功：归零 retries 并移除队列
         self.assertTrue(self.fake_qm.manual_retry(11))
         self.download_douyin.side_effect = None
-        with mock.patch.object(worker_part.time, "time", return_value=1080.0):
-            worker_part.drain()
+        with mock.patch.object(download_worker.time, "time", return_value=1080.0):
+            download_worker.drain()
         self.assertIsNone(self.fake_qm.get(11))
 
     def test_success_with_warning_persists_via_update_item_not_removed(self):
@@ -783,15 +791,15 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
         ]
 
         def _download_with_warn(url):
-            worker_part.WARN.append("部分字幕缺失")
-            worker_part.SRC_TAG = "douyin_web"
+            download_worker.WARN.append("部分字幕缺失")
+            download_worker.SRC_TAG = "douyin_web"
             return ("douyin/2026/w1", "带告警视频", "抖音", "作者W")
 
         self.download_douyin.side_effect = _download_with_warn
         self.subprocess_run.side_effect = RuntimeError("fix_covers failed")
 
-        with mock.patch.object(worker_part.time, "time", return_value=1000.0):
-            worker_part.drain()
+        with mock.patch.object(download_worker.time, "time", return_value=1000.0):
+            download_worker.drain()
 
         kept = self.fake_qm.get(20)
         self.assertIsNotNone(kept)
@@ -800,7 +808,7 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
         self.assertEqual(kept["title"], "带告警视频")
         self.assertEqual(kept["path"], "douyin/2026/w1")
         self.assertTrue(kept["message"].startswith("⚠️ "))
-        self.assertEqual(worker_part.WARN, [])
+        self.assertEqual(download_worker.WARN, [])
         self.assertEqual(self.scan_bumps, 1)
         self.assertEqual(self.ingest_calls[-1]["author"], "作者W")
         self.assertEqual(self.ingest_calls[-1]["src_tag"], "douyin_web")
@@ -818,7 +826,7 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
         for idx, (url, plat, author, avatar) in enumerate(platform_cases, start=1):
             with self.subTest(plat=plat):
                 item = self._make_item(id=200 + idx, url=url, original_url=f"{url}?orig=1", retries=1)
-                worker_part.process_one(item)
+                download_worker.process_one(item)
                 self.assertEqual(item["status"], "done")
                 self.assertEqual(item["retries"], 0)
                 self.assertEqual(item["message"], "完成")
@@ -834,8 +842,8 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
             {"id": 30, "url": dy_url, "original_url": dy_url, "status": "pending", "type": "single"},
         ]
         self.download_douyin.side_effect = RuntimeError("旧目录冲突")
-        with mock.patch.object(worker_part.time, "time", return_value=1000.0):
-            worker_part.drain()
+        with mock.patch.object(download_worker.time, "time", return_value=1000.0):
+            download_worker.drain()
 
         update_calls = [c for c in self.fake_qm.calls if c[0] == "update_item"]
         self.assertEqual(len(update_calls), 1)
@@ -857,7 +865,7 @@ class TestPreservedBehaviorsAndDrain(WorkerRetryTestBase):
         self.canonical_profile_url.return_value = "https://www.douyin.com/user/MS4wLjAB"
         item = self._make_item(url="https://v.douyin.com/profileShort/")
 
-        worker_part.process_one(item)
+        download_worker.process_one(item)
         self.assertEqual(item["type"], "profile")
         self.assertEqual(item["url"], "https://www.douyin.com/user/MS4wLjAB")
         self.assertEqual(item["status"], "done")

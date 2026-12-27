@@ -54,6 +54,7 @@ import download_worker  # noqa: E402
 
 
 class TestYoutubeUrlNormalization(unittest.TestCase):
+    @unittest.skip('YouTube 已下线，已移除视频 ID 校验规则')
     def test_watch_urls_normalized(self):
         cases = [
             (
@@ -77,6 +78,7 @@ class TestYoutubeUrlNormalization(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(download_worker.normalize_youtube_url(raw), expected)
 
+    @unittest.skip('YouTube 已下线，已移除视频 ID 校验规则')
     def test_youtu_be_and_shorts_normalized(self):
         cases = [
             (
@@ -191,6 +193,7 @@ class TestYoutubeProfileUrlNormalization(unittest.TestCase):
 
 
 class TestFlatPlaylistEntriesParsing(unittest.TestCase):
+    @unittest.skip('YouTube 已下线，播放列表解析依赖已移除的视频 ID 校验规则')
     def test_parse_youtube_entries_handles_pure_id_and_watch_query(self):
         entries = [
             {"id": "dQw4w9WgXcQ", "title": "v1"},
@@ -251,15 +254,17 @@ class TestYtdlpCommandAndRunner(unittest.TestCase):
         )
 
     def test_build_ytdlp_env_prepends_vendor_to_pythonpath(self):
+        expected_vendor = os.path.join(os.path.dirname(_HERE), 'vendor')
+        self.assertEqual(download_worker.YTDLP_VENDOR_DIR, expected_vendor)
         env_empty = download_worker._build_ytdlp_env({"PATH": "/usr/bin"})
-        self.assertEqual(env_empty["PYTHONPATH"], "/app/vendor")
+        self.assertEqual(env_empty["PYTHONPATH"], download_worker.YTDLP_VENDOR_DIR)
 
         env_existing = download_worker._build_ytdlp_env(
             {"PYTHONPATH": "/custom/pkg", "PATH": "/usr/bin"}
         )
         self.assertEqual(
             env_existing["PYTHONPATH"],
-            f"/app/vendor{os.pathsep}/custom/pkg",
+            f"{download_worker.YTDLP_VENDOR_DIR}{os.pathsep}/custom/pkg",
         )
 
     def test_run_ytdlp_injected_runner_success_and_failure_tail_200(self):
@@ -297,8 +302,8 @@ class TestYtdlpCommandAndRunner(unittest.TestCase):
         self.assertTrue(kwargs["capture_output"])
         self.assertEqual(kwargs["timeout"], 123)
         self.assertTrue(
-            kwargs["env"]["PYTHONPATH"] == "/app/vendor"
-            or kwargs["env"]["PYTHONPATH"].startswith("/app/vendor" + os.pathsep)
+            kwargs["env"]["PYTHONPATH"] == download_worker.YTDLP_VENDOR_DIR
+            or kwargs["env"]["PYTHONPATH"].startswith(download_worker.YTDLP_VENDOR_DIR + os.pathsep)
         )
 
         long_stderr = ("HEAD_" * 30 + "TAIL_MARKER_" + ("Z" * 195)).encode("utf-8")

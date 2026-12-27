@@ -660,19 +660,14 @@ class TestXhsAuthorResolution(unittest.TestCase):
                 item = {"url": f"https://www.xiaohongshu.com/explore/{NID}"}
                 download_worker.process_one(item)
 
-                self.assertEqual(item["status"], "done")
-                self.xhs_download_images.assert_called_once()
+                self.assertEqual(item["status"], "failed")
+                self.assertEqual(item["retries"], 0)
+                self.assertIn('身份', item['message'])
+                self.xhs_download_images.assert_not_called()
                 self.xhs_download_video.assert_not_called()
-                self.assertEqual(
-                    self.xhs_download_images.call_args.args[3], "小红书用户"
-                )
                 self.ingest_fetch.assert_not_called()
-                self.assertEqual(len(self.ingested), 1)
-                rec = self.ingested[0]
-                self.assertEqual(rec["author"], "小红书用户")
-                self.assertEqual(rec["resolved_author"], "小红书用户")
-                self.assertIsNone(rec["avatar"])
-                self.assertIsNone(rec["resolved_avatar"])
+                self.ingest.assert_not_called()
+                self.assertEqual(self.ingested, [])
 
     def test_video_identity_conflict_raises_and_never_ingests_commenter(self):
         state = {
@@ -709,8 +704,8 @@ class TestXhsAuthorResolution(unittest.TestCase):
         item = {"url": url, "retries": 0}
         download_worker.process_one(item)
 
-        self.assertEqual(item["status"], "pending")
-        self.assertEqual(item["retries"], 1)
+        self.assertEqual(item["status"], "failed")
+        self.assertEqual(item["retries"], 0)
         self.xhs_download_video.assert_not_called()
         self.xhs_download_images.assert_not_called()
         self.ingest.assert_not_called()
@@ -895,7 +890,6 @@ NOTE_TS = 1700000000
 EXPECTED_POST_TIME = _real_datetime.fromtimestamp(NOTE_TS).strftime(
     "%Y-%m-%d %H:%M:%S"
 )
-_CONTRACT_PATH = os.path.join(_HERE, "ingest_contract.txt")
 
 
 class _FakeDatetime:
@@ -904,15 +898,8 @@ class _FakeDatetime:
         return _real_datetime(1999, 1, 1, 0, 0, 0)
 
 
-def _load_contract_ingest(namespace):
-    with open(_CONTRACT_PATH, "r", encoding="utf-8") as f:
-        src = f.read()
-    exec(compile(src, _CONTRACT_PATH, "exec"), namespace)
-    return namespace["ingest"]
-
-
 class TestRealIngestContract(unittest.TestCase):
-    """End-to-end tests against the real ingest() contract in ingest_contract.txt."""
+    """Exercise ingest.ingest with offline metadata and storage fixtures."""
 
     def _patch(self, patcher):
         started = patcher.start()
@@ -1178,7 +1165,8 @@ class TestRealIngestContract(unittest.TestCase):
             "download_avatar_local": self.download_avatar_local,
             "print": self.contract_print,
         }
-        self.contract_ingest = _load_contract_ingest(contract_ns)
+        self._patch(mock.patch.multiple(ingest_mod, create=True, **contract_ns))
+        self.contract_ingest = ingest_mod.ingest
 
         def _bridge_ingest(rel, title, url, plat, author=None, avatar=None, src_tag=""):
             return self.contract_ingest(
@@ -1456,6 +1444,14 @@ class TestRealIngestContract(unittest.TestCase):
                 item = {"url": f"https://www.xiaohongshu.com/explore/{NID}"}
                 download_worker.process_one(item)
 
+                if label == 'gallery_identity_conflict':
+                    self.assertEqual(item['status'], 'failed')
+                    self.xhs_download_images.assert_not_called()
+                    self.ingest.assert_not_called()
+                    self.ingest_fetch.assert_not_called()
+                    self.insert_item.assert_not_called()
+                    self.download_avatar_local.assert_not_called()
+                    continue
                 self.assertEqual(item["status"], "done")
                 self.ingest_fetch.assert_called_once()
                 self.assertEqual(len(self.inserted_rows), 1)

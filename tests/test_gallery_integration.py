@@ -9,7 +9,7 @@ import unittest
 import zlib
 from unittest import mock
 
-import worker_excerpt as we
+import download_worker as we
 
 
 _MISSING = object()
@@ -535,7 +535,8 @@ class TestGalleryIntegration(unittest.TestCase):
         html = _make_note_html(_TARGET_NID, image_list, title=title, extra_html=extra_html)
         self._wire_download_entry(html)
 
-        # Configure XHS-Downloader so Channel 3 runs, while xhs_api.py does not exist.
+        # Disable the signed API so only XHS-Downloader uses the subprocess stub.
+        self._set_we_attr('xhs_api_download', mock.Mock(return_value=False))
         fake_venv = os.path.join(self.tmp_dir, "fake_py")
         fake_cookie = os.path.join(self.tmp_dir, "cookie.txt")
         fake_xhs_dir = os.path.join(self.tmp_dir, "xhs_dl")

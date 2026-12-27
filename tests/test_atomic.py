@@ -9,7 +9,7 @@ import unittest
 import zlib
 from unittest import mock
 
-import worker_excerpt as we
+import download_worker as we
 
 
 _VALID_MP4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"\x00" * 32)

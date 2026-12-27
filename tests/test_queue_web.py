@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""拾光集队列 Web 清理与只读锁文件互斥测试（独立 unittest，仅使用临时目录与桩模块）。"""
+"""拾光集队列 Web 清理与只读锁文件互斥测试，使用真实 Flask 路由和临时队列。"""
 import builtins
 import contextlib
 import errno
@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 if sys.platform != "win32":
     import fcntl
 
-ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
@@ -43,67 +43,6 @@ class _StubLogger:
         self._log("error", msg)
 
 
-def _make_flask_stub():
-    """仅在环境未安装 Flask 时兜底，保证路由与重定向可测。"""
-    mod = types.ModuleType("flask")
-    endpoints = {}
-
-    class _Resp:
-        def __init__(self, body="", status=200, headers=None, **_kw):
-            self.data = body.encode() if isinstance(body, str) else body
-            self.status_code = status
-            self.headers = dict(headers or {})
-
-    class _Client:
-        def __init__(self, routes):
-            self._routes = routes
-
-        def post(self, path):
-            fn = self._routes.get(("POST", path))
-            return fn() if fn is not None else _Resp(status=404)
-
-    class _Flask:
-        def __init__(self, _name):
-            self.config = {}
-            self._routes = {}
-
-        def route(self, rule, methods=None):
-            ms = tuple(m.upper() for m in (methods or ("GET",)))
-
-            def deco(fn):
-                endpoints[fn.__name__] = rule
-                for m in ms:
-                    self._routes[(m, rule)] = fn
-                return fn
-
-            return deco
-
-        def context_processor(self, fn):
-            return fn
-
-        def after_request(self, fn):
-            return fn
-
-        def errorhandler(self, _code):
-            return lambda fn: fn
-
-        def test_client(self):
-            return _Client(self._routes)
-
-    mod.Flask = _Flask
-    mod.Response = _Resp
-    mod.url_for = lambda endpoint, **_kw: endpoints[endpoint]
-    mod.redirect = lambda location, code=302: _Resp(
-        status=code, headers={"Location": location}
-    )
-    mod.request = types.SimpleNamespace(path="/", args={}, form={}, values={})
-    mod.render_template = lambda *a, **kw: ""
-    mod.abort = lambda code: (_ for _ in ()).throw(RuntimeError(f"abort {code}"))
-    mod.jsonify = lambda obj: _Resp(json.dumps(obj))
-    mod.send_file = lambda *a, **kw: _Resp()
-    return mod
-
-
 class TestQueueWeb(unittest.TestCase):
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -112,70 +51,18 @@ class TestQueueWeb(unittest.TestCase):
         self.queue_file = os.path.join(self.tmp, "queue.json")
         self.queue_lock = os.path.join(self.tmp, "queue.lock")
 
-        names = ["config", "logger", "db", "utils", "queue_manager", "app"]
-        need_flask_stub = False
-        try:
-            import flask  # noqa: F401
-        except ImportError:
-            need_flask_stub = True
-            names.append("flask")
+        import app
+        import queue_manager
 
-        self._saved_modules = {name: sys.modules.get(name) for name in names}
-        self.addCleanup(self._restore_modules)
-        for name in names:
-            sys.modules.pop(name, None)
-
-        cfg = types.ModuleType("config")
-        cfg.QUEUE_FILE = self.queue_file
-        cfg.QUEUE_LOCK = self.queue_lock
-        cfg.WORKER_LOCK = os.path.join(self.tmp, "queue.lock.worker")
-        cfg.DB_PATH = os.path.join(self.tmp, "test.db")
-        cfg.MEDIA_ROOT = os.path.join(self.tmp, "media")
-        cfg.STATIC_DIR = os.path.join(self.tmp, "static")
-        cfg.ITEMS_PER_PAGE = 20
-
+        self.app_mod = app
+        self.qm = queue_manager
         self.logger = _StubLogger()
-        lg = types.ModuleType("logger")
-        lg.log = self.logger
-
-        db = types.ModuleType("db")
-        for fn_name in (
-            "init_db", "migrate_db", "ensure_indexes", "query_items",
-            "get_item", "get_item_by_url", "delete_items_tx",
-            "get_platforms", "get_authors", "get_stats",
-        ):
-            setattr(db, fn_name, lambda *a, **kw: None)
-
-        utils = types.ModuleType("utils")
-        utils.list_item_files = lambda *a, **kw: []
-        utils.safe_media_path = lambda p: p
-        utils.platform_label = lambda p: p
-
-        class _AvatarCache:
-            def __init__(self, *a, **kw):
-                pass
-
-        utils.AvatarCache = _AvatarCache
-
-        sys.modules["config"] = cfg
-        sys.modules["logger"] = lg
-        sys.modules["db"] = db
-        sys.modules["utils"] = utils
-        if need_flask_stub:
-            sys.modules["flask"] = _make_flask_stub()
-
-        import queue_manager as qm
-        import app as app_mod
-
-        self.qm = qm
-        self.app_mod = app_mod
-
-    def _restore_modules(self):
-        for name, mod in self._saved_modules.items():
-            if mod is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = mod
+        sandbox = mock.patch.multiple(
+            queue_manager, QUEUE_FILE=self.queue_file,
+            QUEUE_LOCK=self.queue_lock, log=self.logger,
+        )
+        sandbox.start()
+        self.addCleanup(sandbox.stop)
 
     def _cleanup_tmpdir(self):
         if os.path.exists(self.queue_lock):

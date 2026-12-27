@@ -13,8 +13,9 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 
-PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 class _StubLogger:
@@ -62,7 +63,14 @@ def _bootstrap_sandbox(
     if PROJECT_DIR not in sys.path:
         sys.path.insert(0, PROJECT_DIR)
 
+    import config
     cfg = types.ModuleType("config")
+    # Spawned workers also import utils and the full worker configuration.
+    for key, value in vars(config).items():
+        if key.isupper() and key != 'WORKER_LOCK':
+            setattr(cfg, key, value)
+    cfg.MEDIA_ROOT = workdir
+    cfg.DB_PATH = os.path.join(workdir, 'test.db')
     cfg.QUEUE_FILE = os.path.join(workdir, "queue.json")
     cfg.QUEUE_LOCK = os.path.join(workdir, "queue.lock")
     if set_worker_lock_attr or worker_lock is not None:
@@ -87,11 +95,11 @@ def _bootstrap_sandbox(
     sys.modules["logger"] = logger_mod
     sys.modules["wm_worker"] = wm_mod
 
-    for mod_name in ("queue_manager", "worker_tail"):
+    for mod_name in ("queue_manager", "download_worker"):
         sys.modules.pop(mod_name, None)
 
     qm = importlib.import_module("queue_manager")
-    wt = importlib.import_module("worker_tail")
+    wt = importlib.import_module("download_worker")
 
     wt.log = stub_log
     wt.XHS_MIN_GAP = xhs_min_gap
@@ -234,16 +242,21 @@ def _proc_run_worker(workdir, opts, started_ev=None, release_ev=None, result_q=N
 
 class TestQueueAndWorkerEngine(unittest.TestCase):
     def setUp(self):
+        # Child processes inherit these settings. Pacing is covered in test_pace.
+        gaps = mock.patch.dict(os.environ, SGJ_SUBTASK_GAP='0', SGJ_TASK_GAP='0')
+        gaps.start()
+        self.addCleanup(gaps.stop)
         self._saved_modules = {
             k: sys.modules.get(k)
-            for k in ("config", "logger", "wm_worker", "queue_manager", "worker_tail")
+            for k in ("config", "logger", "wm_worker", "queue_manager", "download_worker", "utils", "gallery_check")
         }
         self.tmpdir_obj = tempfile.TemporaryDirectory(prefix="sgj110_test_")
         self.workdir = self.tmpdir_obj.name
         self.ctx = multiprocessing.get_context("spawn")
+        self.addCleanup(self._restore_sandbox)
         self.qm, self.wt, self.log = _bootstrap_sandbox(self.workdir)
 
-    def tearDown(self):
+    def _restore_sandbox(self):
         for k, v in self._saved_modules.items():
             if v is None:
                 sys.modules.pop(k, None)
@@ -296,12 +309,13 @@ class TestQueueAndWorkerEngine(unittest.TestCase):
         self._wait_ready(ready_q, num_procs)
         go_ev.set()
 
+        # Drain the pipe before joining so a full pipe cannot block worker exit.
+        results = [result_q.get(timeout=20) for _ in procs]
         for p in procs:
             p.join(timeout=20)
             self.assertEqual(p.exitcode, 0)
 
-        for _ in range(num_procs):
-            res_list = result_q.get(timeout=5)
+        for res_list in results:
             self.assertEqual(len(res_list), per_proc)
             self.assertTrue(all(r.get("ok") for r in res_list))
 
