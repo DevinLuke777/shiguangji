@@ -3,14 +3,21 @@
 {% block content %}
 <div class="page">
   <a class="back" href="/">← 返回</a>
+  <a class="back imm-btn" href="/immersive?start={{ it['id'] }}" title="沉浸浏览">{{ icon('expand') }} 沉浸</a>
   <div class="card-box">
-    <div class="title">{{ it['title'] or '无标题' }}</div>
+    <div class="title-row">
+      <div class="title">{{ it['title'] or '无标题' }}</div>
+      <div class="title-actions">
+        <a class="rand-next-btn" href="/random" title="随机看一条">{{ icon('random') }} 换一条</a>
+        <button type="button" class="fav-btn{% if fav %} is-fav{% endif %}" id="favBtn" data-id="{{ it['id'] }}" data-fav="{{ '1' if fav else '0' }}" aria-pressed="{{ 'true' if fav else 'false' }}">{{ '已特别收藏' if fav else '加入特别收藏' }}</button>
+      </div>
+    </div>
     <div style="padding:4px 16px 0;font-size:11px;color:var(--sub)">ID: <code style="background:var(--fill);padding:1px 6px;border-radius:4px;color:var(--sub)">{{ it['id'] }}</code></div>
     <div class="author-bar">
-      <img class="av" src="/avatar/{{ it['id'] }}" onerror="this.classList.add('hide')">
+      <img class="av" src="/avatar/{{ it['id'] }}" decoding="async" onerror="this.classList.add('hide')">
       <a class="name" href="/?author={{ it['author_name']|urlencode }}">{{ it['author_name'] or '未知作者' }}</a>
       <span class="plat t-{{ it['platform'] }}">{{ '推特' if it['platform'] == 'X' else it['platform'] }}</span>
-      <span class="time" style="display:flex;flex-direction:column;align-items:flex-end;gap:2px;line-height:1.3"><span>🕐 {{ it['post_date'][:19] if it['post_date'] else '' }}</span><span>📥 {{ it['created_at'][:19] if it['created_at'] else '' }}</span></span>
+      <span class="time" style="display:flex;flex-direction:column;align-items:flex-end;gap:2px;line-height:1.3">{% if it['post_date'] %}<span>发布 {{ it['post_date'][:19] }}</span>{% endif %}{% if it['created_at'] %}<span>入库 {{ it['created_at'][:19] }}</span>{% endif %}</span>
     </div>
     {% if it['content'] %}<div class="content">{{ it['content'] }}</div>{% endif %}
 
@@ -41,18 +48,21 @@
       <div class="video-wrap">
         <video controls preload="metadata" playsinline
                src="{{ url_for('media', relpath=f) }}"
+               data-compat="{{ url_for('compat', relpath=f) }}"
                data-pid="{{ it['id'] }}"></video>
         <div class="vctrl">
-          <button class="vbtn" onclick="vSpeed(this)" data-rate="1">1x</button>
-          <button class="vbtn" onclick="vLoop(this)">↻ 循环</button>
-          <button class="vbtn" onclick="vPiP(this)">⧉ 画中画</button>
-          <a class="vbtn dl-btn" href="{{ url_for('download', item_id=it['id'], f=f) }}">⬇ 下载视频</a>
+          <select class="vbtn" aria-label="播放倍速" onclick="vSpeed(this)" onchange="vSpeed(this)" data-rate="1">
+            {% for speed in [0.5, 1, 1.25, 1.5, 2] %}<option value="{{ speed }}" {% if speed == 1 %}selected{% endif %}>{{ speed }}×</option>{% endfor %}
+          </select>
+          <button class="vbtn" onclick="vLoop(this)" aria-pressed="false">循环</button>
+          <button class="vbtn" onclick="vPiP(this)">画中画</button>
+          <a class="vbtn dl-btn" href="{{ url_for('download', item_id=it['id'], f=f) }}">下载视频</a>
         </div>
       </div>
       {% endfor %}
       {% if ns.imgs|length == 1 %}
-      <img class="single-img" src="{{ url_for('media', relpath=ns.imgs[0]) }}" loading="lazy" onclick="openLb(0)">
-      <div class="dl-row"><a class="vbtn dl-btn" href="{{ url_for('download', item_id=it['id'], f=ns.imgs[0]) }}">⬇ 下载图片</a></div>
+      <img class="single-img" src="{{ url_for('media', relpath=ns.imgs[0]) }}" loading="lazy" decoding="async" onclick="openLb(0)">
+      <div class="dl-row"><a class="vbtn dl-btn" href="{{ url_for('download', item_id=it['id'], f=ns.imgs[0]) }}">下载图片</a></div>
       {% elif ns.imgs|length > 1 %}
       <div class="img-grid">
         {% for f in ns.imgs %}
@@ -65,8 +75,8 @@
         <div class="grid-item{% if mt.v %} has-live{% endif %}"
              {% if mt.v %}data-live="{{ url_for('media', relpath=mt.v) }}"{% endif %}
              onclick="openLb({{ img_idx }})">
-          <img src="{{ url_for('media', relpath=f) }}" loading="lazy">
-          {% if mt.v %}<span class="live-badge">▶ Live</span>{% endif %}
+          <img src="{{ url_for('media', relpath=f) }}" loading="lazy" decoding="async">
+          {% if mt.v %}<span class="live-badge">Live</span>{% endif %}
         </div>
         {% endfor %}
       </div>
@@ -74,13 +84,14 @@
       {# Live 图视频区（独立播放，配对图片上方）#}
       {% if ns.lives %}
       <div class="live-section">
-        <div class="live-title">🎬 Live 图 ({{ ns.lives|length }} 个) · 长按图片看动效 <a href="javascript:void(0)" onclick="saveLivePhotos({{ it['id'] }})" class="live-save-link">存到相册</a></div>
+        <div class="live-title">Live 图 ({{ ns.lives|length }} 个) · 长按图片看动效 <a href="javascript:void(0)" onclick="saveLivePhotos({{ it['id'] }})" class="live-save-link">存到相册</a></div>
         <p class="live-hint" id="liveHint" style="display:none"></p>
         {% for f in ns.lives %}
         <div class="video-wrap live-wrap" style="display:inline-block;width:150px;margin:4px 6px 4px 0">
           <video preload="metadata" playsinline loop muted controls
                  style="width:100%;height:auto;border-radius:10px"
                  src="{{ url_for('media', relpath=f) }}"
+                 data-compat="{{ url_for('compat', relpath=f) }}"
                  data-pid="{{ it['id'] }}_live{{ loop.index }}"></video>
         </div>
         {% endfor %}
@@ -88,10 +99,10 @@
       {% endif %}
     </div>
 
-    {% if it['original_url'] %}<div class="orig">🔗 <a href="{{ it['original_url'] }}" target="_blank">{{ it['original_url'] }}</a></div>{% endif %}
+    {% if it['original_url'] %}<div class="orig"><a href="{{ it['original_url'] }}" target="_blank">{{ it['original_url'] }}</a></div>{% endif %}
     <div style="margin-top:20px;border-top:1px solid var(--border);padding-top:16px">
       <form method="post" action="/delete/{{ it['id'] }}" onsubmit="return confirm('确定删除这条收藏？本地文件也会一并删除！')">
-        <button type="submit" class="del-btn">🗑️ 删除这条收藏</button>
+        <button type="submit" class="del-btn">{{ icon('delete') }} 删除这条收藏</button>
       </form>
     </div>
   </div>
@@ -99,36 +110,132 @@
 
 {% if ns.imgs %}
 <div class="lb" id="lb" onclick="closeLb(event)">
-  <span class="x" onclick="closeLb(event)">&times;</span>
+  <span class="x" onclick="forceCloseLb(event)">&times;</span>
   <span class="nav l" onclick="lbStep(event,-1)">&#10094;</span>
-  <img id="lbImg" src="">
+  <img id="lbImg" src="" decoding="async" draggable="false">
   <span class="nav r" onclick="lbStep(event,1)">&#10095;</span>
   <div class="lb-tools">
     <span class="cnt" id="lbCnt"></span>
-    <button class="lb-btn" onclick="lbRotate()">⟳ 旋转</button>
-    <button class="lb-btn" onclick="lbZoom(1.25)">＋ 放大</button>
-    <button class="lb-btn" onclick="lbZoom(0.8)">－ 缩小</button>
+    <button class="lb-btn" onclick="lbRotate()">旋转</button>
+    <button class="lb-btn" onclick="lbZoom(1.25)">放大</button>
+    <button class="lb-btn" onclick="lbZoom(0.8)">缩小</button>
     <button class="lb-btn" onclick="lbReset()">↺ 重置</button>
-    <a class="lb-btn" id="lbDl" href="#" download>⬇ 下载</a>
+    <a class="lb-btn" id="lbDl" href="#" download>下载</a>
   </div>
 </div>
 <script>
 var dlBase="{{ url_for('download', item_id=it['id']) }}?f=";
 var imgs={{ ns.imgs|map('urlencode')|list|tojson }},idx=0,base="{{ url_for('media', relpath='') }}";
-var lbScale=1,lbRot=0;
-function openLb(i){idx=i;lbScale=1;lbRot=0;document.getElementById('lb').classList.add('on');show()}
+var lbScale=1,lbRot=0,lbX=0,lbY=0;
+var lbSuppressClickUntil=0,lbSuppressDblClickUntil=0;
+
+function suppressLbClick(ms){
+  lbSuppressClickUntil=Math.max(lbSuppressClickUntil,Date.now()+(ms||400));
+}
+
+function clampLbPan(){
+  if(lbScale<=1.001){lbX=0;lbY=0;return;}
+  var img=document.getElementById('lbImg');
+  var rot90=(Math.abs(lbRot)%180)===90;
+  var bw=img?(rot90?img.offsetHeight:img.offsetWidth):0;
+  var bh=img?(rot90?img.offsetWidth:img.offsetHeight):0;
+  if(!bw) bw=window.innerWidth*0.9;
+  if(!bh) bh=window.innerHeight*0.78;
+  var maxX=bw*lbScale>window.innerWidth?((bw*lbScale-window.innerWidth)/2+24):(bw*(lbScale-1)/2);
+  var maxY=bh*lbScale>window.innerHeight?((bh*lbScale-window.innerHeight)/2+24):(bh*(lbScale-1)/2);
+  lbX=Math.max(-maxX,Math.min(maxX,lbX));
+  lbY=Math.max(-maxY,Math.min(maxY,lbY));
+}
+
+function applyLbTransform(){
+  var img=document.getElementById('lbImg');
+  if(!img) return;
+  img.style.transform='translate3d('+lbX.toFixed(1)+'px,'+lbY.toFixed(1)+'px,0) scale('+lbScale.toFixed(3)+') rotate('+lbRot+'deg)';
+  img.classList.toggle('zoomed',lbScale>1.01);
+}
+
+function openLb(i){
+  idx=i;lbScale=1;lbRot=0;lbX=0;lbY=0;
+  var img=document.getElementById('lbImg');
+  if(img) img.classList.remove('interacting');
+  document.getElementById('lb').classList.add('on');
+  show();
+}
+
 function show(){
   var img=document.getElementById('lbImg');
-  img.src=base+imgs[idx];
-  img.style.transform='scale('+lbScale+') rotate('+lbRot+'deg)';
+  var targetSrc=base+imgs[idx];
+  if(img.getAttribute('src')!==targetSrc){
+    img.src=targetSrc;
+  }
+  clampLbPan();
+  applyLbTransform();
   document.getElementById('lbCnt').textContent=(idx+1)+'/'+imgs.length;
   var dl=document.getElementById('lbDl');if(dl)dl.href=dlBase+imgs[idx];
 }
-function closeLb(e){if(e.target.tagName==='IMG'||e.target.classList.contains('nav')||e.target.classList.contains('lb-btn'))return;document.getElementById('lb').classList.remove('on')}
-function lbStep(e,d){e.stopPropagation();idx=(idx+d+imgs.length)%imgs.length;lbScale=1;lbRot=0;show()}
-function lbZoom(f){lbScale=Math.max(0.5,Math.min(4,lbScale*f));show()}
-function lbRotate(){lbRot+=90;show()}
-function lbReset(){lbScale=1;lbRot=0;show()}
+
+function forceCloseLb(e){
+  if(e&&e.stopPropagation) e.stopPropagation();
+  document.getElementById('lb').classList.remove('on');
+}
+
+function closeLb(e){
+  if(Date.now()<lbSuppressClickUntil) return;
+  if(e&&e.target){
+    if(e.target.tagName==='IMG'||e.target.classList.contains('nav')||e.target.classList.contains('lb-btn')||(e.target.closest&&e.target.closest('.lb-tools')))return;
+  }
+  document.getElementById('lb').classList.remove('on');
+}
+
+function lbStep(e,d){
+  if(e&&e.stopPropagation) e.stopPropagation();
+  idx=(idx+d+imgs.length)%imgs.length;
+  lbScale=1;lbRot=0;lbX=0;lbY=0;
+  var img=document.getElementById('lbImg');
+  if(img) img.classList.remove('interacting');
+  show();
+}
+
+function lbZoomAt(newScale,cx,cy){
+  var oldScale=lbScale;
+  var clamped=Math.max(1,Math.min(4,newScale));
+  if(clamped<1.02) clamped=1;
+  if(clamped<=1){
+    lbScale=1;lbX=0;lbY=0;
+  }else{
+    if(typeof cx==='number'&&typeof cy==='number'&&oldScale>0){
+      var ox=cx-window.innerWidth/2;
+      var oy=cy-window.innerHeight/2;
+      var ratio=clamped/oldScale;
+      lbX=ox-(ox-lbX)*ratio;
+      lbY=oy-(oy-lbY)*ratio;
+    }
+    lbScale=clamped;
+    clampLbPan();
+  }
+  applyLbTransform();
+}
+
+function lbZoom(f){lbZoomAt(lbScale*f)}
+function lbRotate(){lbRot+=90;clampLbPan();applyLbTransform()}
+function lbReset(){
+  lbScale=1;lbRot=0;lbX=0;lbY=0;
+  var img=document.getElementById('lbImg');
+  if(img) img.classList.remove('interacting');
+  applyLbTransform();
+}
+
+function toggleLbDoubleZoom(cx,cy){
+  var img=document.getElementById('lbImg');
+  if(img) img.classList.remove('interacting');
+  if(lbScale>1.01){
+    lbScale=1;lbX=0;lbY=0;
+    applyLbTransform();
+  }else{
+    lbZoomAt(2,cx,cy);
+  }
+}
+
 document.addEventListener('keydown',function(e){
   var lb=document.getElementById('lb');
   if(!lb.classList.contains('on'))return;
@@ -140,26 +247,307 @@ document.addEventListener('keydown',function(e){
   if(e.key==='-')lbZoom(0.8);
   if(e.key==='r'||e.key==='R')lbRotate();
 });
+
+/* 灯箱触摸手势（单指滑切、双指捏合 1x-4x、双击 1x/2x、放大拖移）+ 滚轮缩放 + 桌面拖移 */
+(function(){
+  var lb=document.getElementById('lb');
+  var img=document.getElementById('lbImg');
+  if(!lb||!img) return;
+
+  var SWIPE_THRESHOLD=50;
+  var mode='none';
+  var startX=0,startY=0,startLbX=0,startLbY=0;
+  var startDist=1,startScale=1,pinchMidX=0,pinchMidY=0;
+  var moved=false;
+  var lastTapTime=0,lastTapX=0,lastTapY=0;
+
+  function isControl(el){
+    return !!(el&&el.closest&&el.closest('.lb-tools, .nav, .x'));
+  }
+  function touchDist(t1,t2){
+    var dx=t2.clientX-t1.clientX,dy=t2.clientY-t1.clientY;
+    return Math.max(1,Math.sqrt(dx*dx+dy*dy));
+  }
+  function initPinch(t1,t2){
+    mode='pinch';
+    moved=true;
+    suppressLbClick(500);
+    startDist=touchDist(t1,t2);
+    startScale=lbScale;
+    pinchMidX=(t1.clientX+t2.clientX)/2;
+    pinchMidY=(t1.clientY+t2.clientY)/2;
+    startLbX=lbX;
+    startLbY=lbY;
+    img.classList.add('interacting');
+  }
+
+  lb.addEventListener('touchstart',function(e){
+    if(!lb.classList.contains('on')||isControl(e.target)) return;
+    if(e.touches.length===2){
+      e.preventDefault();
+      initPinch(e.touches[0],e.touches[1]);
+    }else if(e.touches.length===1){
+      moved=false;
+      startX=e.touches[0].clientX;
+      startY=e.touches[0].clientY;
+      startLbX=lbX;
+      startLbY=lbY;
+      mode=(lbScale>1.01)?'pan':'swipe';
+    }
+  },{passive:false});
+
+  lb.addEventListener('touchmove',function(e){
+    if(!lb.classList.contains('on')||mode==='none') return;
+    if(e.touches.length===2){
+      e.preventDefault();
+      if(mode!=='pinch'){
+        initPinch(e.touches[0],e.touches[1]);
+        return;
+      }
+      moved=true;
+      suppressLbClick(500);
+      var dist=touchDist(e.touches[0],e.touches[1]);
+      var curMx=(e.touches[0].clientX+e.touches[1].clientX)/2;
+      var curMy=(e.touches[0].clientY+e.touches[1].clientY)/2;
+      var newScale=Math.max(1,Math.min(4,startScale*(dist/startDist)));
+      var ox=pinchMidX-window.innerWidth/2;
+      var oy=pinchMidY-window.innerHeight/2;
+      var ratio=newScale/startScale;
+      lbX=(curMx-pinchMidX)+ox-(ox-startLbX)*ratio;
+      lbY=(curMy-pinchMidY)+oy-(oy-startLbY)*ratio;
+      lbScale=newScale;
+      clampLbPan();
+      applyLbTransform();
+      return;
+    }
+    if(e.touches.length===1){
+      var dx=e.touches[0].clientX-startX;
+      var dy=e.touches[0].clientY-startY;
+      if(mode==='pan'){
+        e.preventDefault();
+        if(Math.abs(dx)>4||Math.abs(dy)>4){
+          moved=true;
+          suppressLbClick(500);
+        }
+        img.classList.add('interacting');
+        lbX=startLbX+dx;
+        lbY=startLbY+dy;
+        clampLbPan();
+        applyLbTransform();
+      }else if(mode==='swipe'){
+        if(Math.abs(dx)>8||Math.abs(dy)>8){
+          moved=true;
+          suppressLbClick(500);
+        }
+        if(moved&&Math.abs(dx)>Math.abs(dy)){
+          e.preventDefault();
+          if(imgs.length>1){
+            img.classList.add('interacting');
+            lbX=dx;
+            lbY=0;
+            applyLbTransform();
+          }
+        }else if(moved){
+          e.preventDefault();
+        }
+      }
+    }
+  },{passive:false});
+
+  function finishTouch(e){
+    if(mode==='none') return;
+    img.classList.remove('interacting');
+    if(mode==='pinch'){
+      suppressLbClick(500);
+      if(e.touches&&e.touches.length===1&&lbScale>1.01){
+        mode='pan';
+        startX=e.touches[0].clientX;
+        startY=e.touches[0].clientY;
+        startLbX=lbX;
+        startLbY=lbY;
+        return;
+      }
+      if(lbScale<1.02){lbScale=1;lbX=0;lbY=0;}
+      clampLbPan();
+      applyLbTransform();
+      mode='none';
+      return;
+    }
+    var endTouch=e.changedTouches&&e.changedTouches[0];
+    var dx=endTouch?(endTouch.clientX-startX):0;
+    var dy=endTouch?(endTouch.clientY-startY):0;
+
+    if(mode==='pan'){
+      if(moved){
+        suppressLbClick(500);
+        mode='none';
+        return;
+      }
+    }else if(mode==='swipe'){
+      if(moved){
+        suppressLbClick(500);
+        if(lbScale<=1.01&&Math.abs(dx)>=SWIPE_THRESHOLD&&Math.abs(dx)>Math.abs(dy)&&imgs.length>1){
+          lbStep(null,dx<0?1:-1);
+        }else{
+          lbX=0;lbY=0;
+          applyLbTransform();
+        }
+        mode='none';
+        return;
+      }
+    }
+
+    /* 未拖动：检测图片双击切换 1x/2x */
+    if(endTouch&&e.target===img){
+      var now=Date.now();
+      if(now-lastTapTime<300&&Math.abs(endTouch.clientX-lastTapX)<36&&Math.abs(endTouch.clientY-lastTapY)<36){
+        if(e.cancelable) e.preventDefault();
+        suppressLbClick(500);
+        lbSuppressDblClickUntil=now+600;
+        lastTapTime=0;
+        toggleLbDoubleZoom(endTouch.clientX,endTouch.clientY);
+      }else{
+        lastTapTime=now;
+        lastTapX=endTouch.clientX;
+        lastTapY=endTouch.clientY;
+      }
+    }else{
+      lastTapTime=0;
+    }
+    mode='none';
+  }
+
+  lb.addEventListener('touchend',finishTouch,{passive:false});
+  lb.addEventListener('touchcancel',function(){
+    img.classList.remove('interacting');
+    if(mode==='swipe'){lbX=0;lbY=0;applyLbTransform();}
+    suppressLbClick(400);
+    mode='none';
+  },{passive:true});
+
+  /* 双击图片切换 1x/2x（桌面端） */
+  img.addEventListener('dblclick',function(e){
+    if(!lb.classList.contains('on')) return;
+    if(Date.now()<lbSuppressDblClickUntil) return;
+    e.preventDefault();
+    e.stopPropagation();
+    suppressLbClick(350);
+    toggleLbDoubleZoom(e.clientX,e.clientY);
+  });
+
+  /* 滚轮缩放（1x-4x） */
+  lb.addEventListener('wheel',function(e){
+    if(!lb.classList.contains('on')) return;
+    e.preventDefault();
+    suppressLbClick(300);
+    var step=e.deltaY<0?1.18:(1/1.18);
+    lbZoomAt(lbScale*step,e.clientX,e.clientY);
+  },{passive:false});
+
+  /* 桌面端放大后鼠标拖动平移 */
+  var mDragging=false,mMoved=false,mStartX=0,mStartY=0,mStartLbX=0,mStartLbY=0;
+  img.addEventListener('mousedown',function(e){
+    if(!lb.classList.contains('on')||e.button!==0||lbScale<=1.01) return;
+    e.preventDefault();
+    mDragging=true;
+    mMoved=false;
+    mStartX=e.clientX;
+    mStartY=e.clientY;
+    mStartLbX=lbX;
+    mStartLbY=lbY;
+    img.classList.add('interacting');
+  });
+  window.addEventListener('mousemove',function(e){
+    if(!mDragging) return;
+    var dx=e.clientX-mStartX,dy=e.clientY-mStartY;
+    if(Math.abs(dx)>3||Math.abs(dy)>3){
+      mMoved=true;
+      suppressLbClick(350);
+    }
+    lbX=mStartLbX+dx;
+    lbY=mStartLbY+dy;
+    clampLbPan();
+    applyLbTransform();
+  });
+  window.addEventListener('mouseup',function(){
+    if(!mDragging) return;
+    mDragging=false;
+    img.classList.remove('interacting');
+    if(mMoved) suppressLbClick(350);
+  });
+})();
 </script>
 {% endif %}
 
 <script>
+/* 返回按钮优先沿原筛选页 history.back()，保留筛选参数与滚动位置 */
+(function(){
+  var back=document.querySelector('a.back');
+  if(!back) return;
+  back.addEventListener('click',function(e){
+    if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0) return;
+    try{
+      if(window.history.length>1){
+        e.preventDefault();
+        window.history.back();
+      }
+    }catch(_){}
+  });
+})();
+
+/* ── 特别收藏切换 ── */
+(function(){
+  var btn=document.getElementById('favBtn');
+  if(!btn) return;
+  var busy=false;
+  btn.addEventListener('click',function(){
+    if(busy) return;
+    var itemId=btn.getAttribute('data-id');
+    if(!itemId) return;
+    busy=true;
+    btn.disabled=true;
+    function unlock(){
+      busy=false;
+      btn.disabled=false;
+    }
+    fetch('/api/fav/'+itemId,{method:'POST',credentials:'same-origin'})
+      .then(function(resp){
+        if(!resp.ok) throw new Error('HTTP '+resp.status);
+        return resp.json();
+      })
+      .then(function(data){
+        if(data&&data.ok){
+          var on=!!data.fav;
+          btn.classList.toggle('is-fav',on);
+          btn.setAttribute('data-fav',on?'1':'0');
+          btn.setAttribute('aria-pressed',on?'true':'false');
+          btn.textContent=on?'已特别收藏':'加入特别收藏';
+        }
+        unlock();
+      })
+      .catch(function(){
+        unlock();
+      });
+  });
+})();
+
 /* ── 视频播放增强 ── */
-// 播放速度切换：1x → 1.25x → 1.5x → 2x → 0.5x → 1x
 function vSpeed(btn){
   var v=btn.closest('.video-wrap').querySelector('video');
-  var rates=[1,1.25,1.5,2,0.5];
-  var cur=rates.indexOf(parseFloat(btn.dataset.rate));
-  var next=rates[(cur+1)%rates.length];
-  v.playbackRate=next;
-  btn.dataset.rate=next;
-  btn.textContent=next+'x';
+  if(btn.value && btn.value!==btn.dataset.rate){
+    v.playbackRate=Number(btn.value);
+    btn.dataset.rate=btn.value;
+  }
 }
+document.querySelectorAll('.video-wrap select[data-rate]').forEach(function(menu){
+  var video=menu.closest('.video-wrap').querySelector('video');
+  video.addEventListener('ratechange',function(){menu.value=menu.dataset.rate=String(video.playbackRate);});
+});
 // 循环播放
 function vLoop(btn){
   var v=btn.closest('.video-wrap').querySelector('video');
   v.loop=!v.loop;
-  btn.style.opacity=v.loop?'1':'0.5';
+  btn.setAttribute('aria-pressed',String(v.loop));
 }
 // 画中画
 async function vPiP(btn){
@@ -172,8 +560,69 @@ async function vPiP(btn){
     }
   }catch(e){}
 }
+// H.265 播放兼容检测与回退（不支持 HEVC 时优先切 compat，播放 error 再兜底，仍失败给提示）
+var _hevcProbe=document.createElement('video');
+var _canPlayHevc=!!(_hevcProbe.canPlayType&&_hevcProbe.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"')!=='');
+function _showCompatHint(v){
+  var wrap=v.closest('.video-wrap');
+  if(!wrap||wrap.querySelector('.compat-hint'))return;
+  var p=document.createElement('p');
+  p.className='compat-hint';
+  p.style.cssText='margin:6px 0 0;font-size:12px;color:var(--sub);line-height:1.4';
+  p.textContent='此浏览器不支持 H.265，可用 Safari/Edge 或点下载原片';
+  var ctrl=wrap.querySelector('.vctrl');
+  if(ctrl){
+    wrap.insertBefore(p,ctrl);
+  }else{
+    wrap.appendChild(p);
+  }
+}
 // 双击全屏（单击交给原生 controls，避免抢事件导致「点播放→立刻暂停」）
 document.querySelectorAll('.video-wrap video').forEach(function(v){
+  var origSrc=v.getAttribute('src')||'';
+  var compatSrc=v.dataset.compat||'';
+  var triedOrig=false;
+  var triedCompat=false;
+  if(compatSrc){
+    v.addEventListener('error',function(){
+      if(!triedCompat){
+        triedCompat=true;
+        v.src=compatSrc;
+        v.load();
+        return;
+      }
+      if(!triedOrig&&origSrc){
+        triedOrig=true;
+        v.src=origSrc;
+        v.load();
+        return;
+      }
+      _showCompatHint(v);
+    });
+    v.addEventListener('loadedmetadata',function(){
+      if(v.videoWidth===0&&v.videoHeight===0){
+        if(!triedCompat){
+          triedCompat=true;
+          v.src=compatSrc;
+          v.load();
+        }else{
+          _showCompatHint(v);
+        }
+      }
+    });
+    if(!_canPlayHevc){
+      triedCompat=true;
+      v.src=compatSrc;
+      v.load();
+    }else{
+      triedOrig=true;
+      if(v.error){
+        triedCompat=true;
+        v.src=compatSrc;
+        v.load();
+      }
+    }
+  }
   v.addEventListener('dblclick',function(e){
     e.preventDefault();
     if(document.fullscreenElement){

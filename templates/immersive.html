@@ -1,0 +1,1058 @@
+<!DOCTYPE html>
+<html lang="zh" class="imm-html">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta http-equiv="Cache-Control" content="no-cache,no-store,must-revalidate">
+<link rel="icon" href="/static/favicon.ico" sizes="any">
+<link rel="icon" type="image/svg+xml" href="/static/brand/logo.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="/static/favicon-16.png">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<link rel="manifest" href="/static/site.webmanifest">
+<meta name="theme-color" content="#000000">
+<title>{% if initial_item and initial_item.title %}{{ initial_item.title }} - {% endif %}沉浸浏览 - 拾光集</title>
+<link rel="stylesheet" href="/static/css/main.css">
+</head>
+<body class="imm-body">
+<main class="imm-shell" id="immShell">
+  <div class="imm-stage" id="immStage" role="region" aria-label="沉浸式上下滑动浏览">
+    <div class="imm-top-hud" id="immTopHud">
+      <button type="button" class="imm-pill imm-sound-pill" id="immSoundPill" style="display:none" aria-label="切换声音">
+        <span id="immSoundIc"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9h4l5-5v16l-5-5H3z"/><path d="M16 9l6 6m0-6-6 6"/></svg></span>
+        <span id="immSoundTxt">静音 · 点视频开声</span>
+      </button>
+      <div class="imm-pill imm-photo-pill" id="immPhotoPill" style="display:none">1 / 1</div>
+    </div>
+
+    <div class="imm-viewport" id="immViewport">
+      {% if initial_item %}
+      <div class="imm-slide is-active" data-ssr="1" data-id="{{ initial_item.id }}">
+        {% set vids = initial_item.media | selectattr('type', 'equalto', 'video') | list %}
+        {% set imgs = initial_item.media | selectattr('type', 'equalto', 'image') | list %}
+        {% if vids %}
+        <div class="imm-media-box">
+          <video class="imm-video"
+                 autoplay muted playsinline webkit-playsinline loop preload="auto"
+                 src="{{ vids[0].url }}"
+                 data-orig="{{ vids[0].url }}"
+                 data-compat="{{ vids[0].compat_url or '' }}"></video>
+        </div>
+        {% elif imgs %}
+        <div class="imm-media-box">
+          <img class="imm-img" src="{{ imgs[0].url }}" alt="{{ initial_item.title or '' }}" decoding="async" draggable="false">
+        </div>
+        {% else %}
+        <div class="imm-text-card">
+          <div class="imm-text-card-title">{{ initial_item.title or '无标题' }}</div>
+          {% if initial_item.content %}
+          <div class="imm-text-card-body">{{ initial_item.content }}</div>
+          {% endif %}
+        </div>
+        {% endif %}
+      </div>
+      {% else %}
+      <div class="imm-empty" id="immEmpty">
+        <span class="imm-empty-ic" aria-hidden="true"></span>
+        <div class="imm-empty-title">暂无可浏览的收藏</div>
+        <div class="imm-empty-tip">回到首页粘贴链接，收藏第一条内容吧</div>
+        <a class="imm-empty-btn" href="/">返回首页</a>
+      </div>
+      {% endif %}
+    </div>
+
+    <div class="imm-scrim" id="immScrim" {% if not initial_item %}style="display:none"{% endif %}></div>
+
+    <div class="imm-meta" id="immMeta" {% if not initial_item %}style="display:none"{% endif %}>
+      <div class="imm-author-row">
+        <img class="imm-av" id="immAv"
+             src="{{ initial_item.avatar_url if initial_item else '' }}"
+             alt="" decoding="async"
+             onerror="this.classList.add('hide')">
+        <span class="imm-author" id="immAuthor">{{ (initial_item.author_name or '未知作者') if initial_item else '' }}</span>
+        <span class="imm-plat{% if initial_item and initial_item.platform %} t-{{ initial_item.platform }}{% endif %}" id="immPlat">{{ ('推特' if initial_item.platform == 'X' else initial_item.platform) if initial_item else '' }}</span>
+        <span class="imm-date" id="immDate">{{ initial_item.post_date[:10] if (initial_item and initial_item.post_date) else '' }}</span>
+      </div>
+      <div class="imm-title" id="immTitle">{{ (initial_item.title or '无标题') if initial_item else '' }}</div>
+      <div class="imm-desc" id="immDesc" {% if not (initial_item and initial_item.content and initial_item.content != initial_item.title) %}style="display:none"{% endif %}>{{ initial_item.content if initial_item else '' }}</div>
+    </div>
+
+    <aside class="imm-actions" id="immActions" aria-label="悬浮操作栏">
+      <button type="button"
+              class="imm-act-btn{% if initial_item and initial_item.fav %} is-fav{% endif %}"
+              id="immFavBtn"
+              {% if not initial_item %}style="display:none"{% endif %}
+              data-id="{{ initial_item.id if initial_item else '' }}"
+              aria-pressed="{{ 'true' if (initial_item and initial_item.fav) else 'false' }}"
+              title="特别收藏" aria-label="{{ '已特别收藏' if initial_item and initial_item.fav else '加入特别收藏' }}">
+        <span class="imm-act-ic" id="immFavIc"><svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2l3 6.5 7 1-5 5 1.2 7-6.2-3.4-6.2 3.4L7 14.5l-5-5 7-1z"/></svg></span>
+        <span class="imm-act-txt" id="immFavTxt">{{ '已星标' if (initial_item and initial_item.fav) else '星标' }}</span>
+      </button>
+      <a class="imm-act-btn"
+         id="immDetailBtn"
+         {% if not initial_item %}style="display:none"{% endif %}
+         href="{{ initial_item.detail_url if initial_item else '/' }}"
+         title="查看详情">
+        <span class="imm-act-ic"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 3h14v18H5zM8 8h8M8 12h8M8 16h5"/></svg></span>
+        <span class="imm-act-txt">详情</span>
+      </a>
+      <a class="imm-act-btn imm-exit-btn"
+         id="immExitBtn"
+         href="/"
+         title="退出沉浸浏览 (Esc)">
+        <span class="imm-act-ic"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M5 5l14 14M19 5 5 19"/></svg></span>
+        <span class="imm-act-txt">退出</span>
+      </a>
+    </aside>
+
+    <div class="imm-toast" id="immToast" aria-live="polite"></div>
+  </div>
+</main>
+
+<script id="immInitData" type="application/json">{{ initial_items | tojson }}</script>
+<script>
+(function(){
+  'use strict';
+
+  var FETCH_LIMIT = 4;
+  var SWIPE_THRESHOLD = 60;
+  var FLICK_MIN_PX = 24;
+  var FLICK_MAX_MS = 260;
+  var FLICK_MIN_VEL = 0.35;
+  var ANIM_MS = 280;
+
+  var stage = document.getElementById('immStage');
+  var viewport = document.getElementById('immViewport');
+  var metaEl = document.getElementById('immMeta');
+  var scrimEl = document.getElementById('immScrim');
+  var avEl = document.getElementById('immAv');
+  var authorEl = document.getElementById('immAuthor');
+  var platEl = document.getElementById('immPlat');
+  var dateEl = document.getElementById('immDate');
+  var titleEl = document.getElementById('immTitle');
+  var descEl = document.getElementById('immDesc');
+  var favBtn = document.getElementById('immFavBtn');
+  var favTxt = document.getElementById('immFavTxt');
+  var detailBtn = document.getElementById('immDetailBtn');
+  var exitBtn = document.getElementById('immExitBtn');
+  var soundPill = document.getElementById('immSoundPill');
+  var soundIc = document.getElementById('immSoundIc');
+  var soundTxt = document.getElementById('immSoundTxt');
+  var photoPill = document.getElementById('immPhotoPill');
+  var toastEl = document.getElementById('immToast');
+
+  var hevcProbe = document.createElement('video');
+  var canPlayHevc = !!(hevcProbe.canPlayType && hevcProbe.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"') !== '');
+
+  var initRaw = [];
+  try {
+    var initNode = document.getElementById('immInitData');
+    initRaw = initNode ? JSON.parse(initNode.textContent || '[]') : [];
+  } catch (_) {
+    initRaw = [];
+  }
+
+  var state = {
+    items: Array.isArray(initRaw) ? initRaw.slice() : [],
+    curIndex: 0,
+    curId: (initRaw && initRaw[0]) ? initRaw[0].id : null,
+    hasMoreNext: true,
+    hasMorePrev: true,
+    loadingNext: false,
+    loadingPrev: false,
+    animating: false,
+    dragging: false,
+    favBusy: false,
+    userUnmuted: false,
+    lastSwipeAt: 0
+  };
+
+  var slidePool = {};       // itemId -> slide DOM element
+  var photoState = {};      // itemId -> current photo index
+  var preloadedAssets = {}; // url -> 1
+  var toastTimer = null;
+
+  function showToast(msg) {
+    if (!toastEl || !msg) return;
+    toastEl.textContent = msg;
+    toastEl.classList.add('on');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function() {
+      toastEl.classList.remove('on');
+    }, 1400);
+  }
+
+  function exitImmersive(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    try {
+      if (window.history.length > 1 && document.referrer) {
+        var ref = new URL(document.referrer, location.href);
+        if (ref.origin === location.origin && ref.pathname !== '/immersive') {
+          window.history.back();
+          return;
+        }
+      }
+    } catch (_) {}
+    window.location.href = '/';
+  }
+
+  if (exitBtn) {
+    exitBtn.addEventListener('click', function(e) {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (typeof e.button === 'number' && e.button !== 0)) return;
+      exitImmersive(e);
+    });
+  }
+
+  if (!state.items.length) {
+    return;
+  }
+
+  function currentItem() {
+    return state.items[state.curIndex] || null;
+  }
+
+  function platformName(p) {
+    if (!p) return '';
+    return p === 'X' ? '推特' : p;
+  }
+
+  function splitMedia(item) {
+    var list = (item && Array.isArray(item.media)) ? item.media : [];
+    var vids = [], imgs = [];
+    for (var i = 0; i < list.length; i++) {
+      if (!list[i] || !list[i].url) continue;
+      if (list[i].type === 'video') vids.push(list[i]);
+      else if (list[i].type === 'image') imgs.push(list[i]);
+    }
+    return { vids: vids, imgs: imgs };
+  }
+
+  function updateSoundHud(videoEl) {
+    if (!soundPill) return;
+    if (!videoEl) {
+      soundPill.style.display = 'none';
+      return;
+    }
+    soundPill.style.display = 'inline-flex';
+    var muted = !!videoEl.muted;
+    if (soundIc) soundIc.querySelector('path:last-child').setAttribute('d', muted ? 'M16 9l6 6m0-6-6 6' : 'M16 8q4 4 0 8M19 5q6 7 0 14');
+    if (soundTxt) soundTxt.textContent = muted ? '静音 · 点视频开声' : '声音已开启';
+    soundPill.classList.toggle('is-unmuted', !muted);
+  }
+
+  function toggleActiveVideoSound() {
+    var item = currentItem();
+    if (!item) return;
+    var slide = slidePool[item.id];
+    if (!slide) return;
+    var v = slide.querySelector('video.imm-video');
+    if (!v) return;
+    v.muted = !v.muted;
+    state.userUnmuted = !v.muted;
+    if (v.paused) {
+      v.play().catch(function(){});
+    }
+    updateSoundHud(v);
+    showToast(v.muted ? '已静音' : '已开启声音');
+  }
+
+  if (soundPill) {
+    soundPill.addEventListener('click', function(e) {
+      e.stopPropagation();
+      toggleActiveVideoSound();
+    });
+  }
+
+  function bindVideoCompatAndEvents(v, itemId) {
+    if (!v || v.dataset.immBound) return;
+    v.dataset.immBound = '1';
+    v.playsInline = true;
+    v.loop = true;
+    v.muted = true;
+    v.defaultMuted = true;
+
+    var origSrc = v.getAttribute('data-orig') || v.getAttribute('src') || '';
+    var compatSrc = v.getAttribute('data-compat') || (origSrc.indexOf('/media/') === 0 ? '/compat/' + origSrc.slice(7) : '');
+    var triedOrig = false;
+    var triedCompat = false;
+
+    function resumeIfActive() {
+      var cur = currentItem();
+      if (cur && cur.id === itemId && !document.hidden) {
+        v.play().catch(function(){});
+      }
+    }
+
+    if (compatSrc) {
+      v.addEventListener('error', function() {
+        if (!triedCompat) {
+          triedCompat = true;
+          v.src = compatSrc;
+          v.load();
+          resumeIfActive();
+          return;
+        }
+        if (!triedOrig && origSrc) {
+          triedOrig = true;
+          v.src = origSrc;
+          v.load();
+          resumeIfActive();
+        }
+      });
+      v.addEventListener('loadedmetadata', function() {
+        if (v.videoWidth === 0 && v.videoHeight === 0 && !triedCompat) {
+          triedCompat = true;
+          v.src = compatSrc;
+          v.load();
+          resumeIfActive();
+        }
+      });
+      if (!canPlayHevc) {
+        triedCompat = true;
+        if (v.getAttribute('src') !== compatSrc) {
+          v.src = compatSrc;
+          v.load();
+        }
+      } else {
+        triedOrig = true;
+      }
+    }
+
+    v.addEventListener('click', function(e) {
+      if (Date.now() - state.lastSwipeAt < 360) return;
+      e.stopPropagation();
+      var cur = currentItem();
+      if (!cur || cur.id !== itemId) return;
+      toggleActiveVideoSound();
+    });
+  }
+
+  function updatePhotoPager(item, slide, newIdx) {
+    var m = splitMedia(item);
+    var total = m.imgs.length;
+    if (total <= 1 || m.vids.length > 0) {
+      if (currentItem() && currentItem().id === item.id && photoPill) {
+        photoPill.style.display = 'none';
+      }
+      return;
+    }
+    var idx = ((newIdx % total) + total) % total;
+    photoState[item.id] = idx;
+    if (slide) {
+      var track = slide.querySelector('.imm-car-track');
+      if (track) {
+        track.style.transform = 'translate3d(' + (-idx * 100) + '%,0,0)';
+      }
+      var dots = slide.querySelectorAll('.imm-dot');
+      for (var i = 0; i < dots.length; i++) {
+        dots[i].classList.toggle('on', i === idx);
+      }
+    }
+    if (currentItem() && currentItem().id === item.id && photoPill) {
+      photoPill.style.display = 'inline-flex';
+      photoPill.textContent = (idx + 1) + ' / ' + total;
+    }
+  }
+
+  function createSlideEl(item) {
+    var el = document.createElement('div');
+    el.className = 'imm-slide';
+    el.setAttribute('data-id', String(item.id));
+
+    var m = splitMedia(item);
+    if (m.vids.length > 0) {
+      var vbox = document.createElement('div');
+      vbox.className = 'imm-media-box';
+      var v = document.createElement('video');
+      v.className = 'imm-video';
+      v.setAttribute('playsinline', '');
+      v.setAttribute('webkit-playsinline', '');
+      v.setAttribute('muted', '');
+      v.setAttribute('loop', '');
+      v.setAttribute('preload', 'metadata');
+      v.setAttribute('src', m.vids[0].url);
+      v.setAttribute('data-orig', m.vids[0].url);
+      v.setAttribute('data-compat', m.vids[0].compat_url || '');
+      vbox.appendChild(v);
+      el.appendChild(vbox);
+      bindVideoCompatAndEvents(v, item.id);
+    } else if (m.imgs.length === 1) {
+      var ibox = document.createElement('div');
+      ibox.className = 'imm-media-box';
+      var img = document.createElement('img');
+      img.className = 'imm-img';
+      img.src = m.imgs[0].url;
+      img.alt = item.title || '';
+      img.decoding = 'async';
+      img.draggable = false;
+      ibox.appendChild(img);
+      el.appendChild(ibox);
+    } else if (m.imgs.length > 1) {
+      var car = document.createElement('div');
+      car.className = 'imm-carousel';
+      var track = document.createElement('div');
+      track.className = 'imm-car-track';
+      for (var i = 0; i < m.imgs.length; i++) {
+        var cell = document.createElement('div');
+        cell.className = 'imm-car-cell';
+        var cimg = document.createElement('img');
+        cimg.className = 'imm-img';
+        cimg.src = m.imgs[i].url;
+        cimg.alt = item.title || '';
+        cimg.decoding = 'async';
+        cimg.draggable = false;
+        cell.appendChild(cimg);
+        track.appendChild(cell);
+      }
+      car.appendChild(track);
+
+      var prevBtn = document.createElement('button');
+      prevBtn.type = 'button';
+      prevBtn.className = 'imm-car-nav prev';
+      prevBtn.setAttribute('aria-label', '上一张图片');
+      prevBtn.textContent = '‹';
+      prevBtn.addEventListener('click', function(e) {
+        e.stopPropagation();
+        updatePhotoPager(item, el, (photoState[item.id] || 0) - 1);
+      });
+
+      var nextBtn = document.createElement('button');
+      nextBtn.type = 'button';
+      nextBtn.className = 'imm-car-nav next';
+      nextBtn.setAttribute('aria-label', '下一张图片');
+      nextBtn.textContent = '›';
+      nextBtn.addEventListener('click', function(e) {
+        e.stopPropagation();
+        updatePhotoPager(item, el, (photoState[item.id] || 0) + 1);
+      });
+
+      var dots = document.createElement('div');
+      dots.className = 'imm-dots';
+      var maxDots = Math.min(m.imgs.length, 9);
+      for (var d = 0; d < maxDots; d++) {
+        var dot = document.createElement('span');
+        dot.className = 'imm-dot' + (d === 0 ? ' on' : '');
+        dots.appendChild(dot);
+      }
+
+      car.appendChild(prevBtn);
+      car.appendChild(nextBtn);
+      car.appendChild(dots);
+      el.appendChild(car);
+      photoState[item.id] = photoState[item.id] || 0;
+    } else {
+      var tcard = document.createElement('div');
+      tcard.className = 'imm-text-card';
+      var tt = document.createElement('div');
+      tt.className = 'imm-text-card-title';
+      tt.textContent = item.title || '无标题';
+      tcard.appendChild(tt);
+      if (item.content) {
+        var tb = document.createElement('div');
+        tb.className = 'imm-text-card-body';
+        tb.textContent = item.content;
+        tcard.appendChild(tb);
+      }
+      el.appendChild(tcard);
+    }
+
+    return el;
+  }
+
+  function getOrCreateSlide(item) {
+    if (!slidePool[item.id]) {
+      slidePool[item.id] = createSlideEl(item);
+    }
+    return slidePool[item.id];
+  }
+
+  function pauseSlideVideo(slide) {
+    if (!slide) return;
+    var v = slide.querySelector('video.imm-video');
+    if (v && !v.paused) {
+      try { v.pause(); } catch (_) {}
+    }
+  }
+
+  function playSlideVideo(slide) {
+    if (!slide) {
+      updateSoundHud(null);
+      return;
+    }
+    var v = slide.querySelector('video.imm-video');
+    if (!v) {
+      updateSoundHud(null);
+      return;
+    }
+    v.preload = 'auto';
+    v.muted = !state.userUnmuted;
+    var p = v.play();
+    if (p && typeof p.then === 'function') {
+      p.then(function() {
+        updateSoundHud(v);
+      }).catch(function() {
+        v.muted = true;
+        updateSoundHud(v);
+        v.play().catch(function(){});
+      });
+    } else {
+      updateSoundHud(v);
+    }
+  }
+
+  function setSlideOffset(slide, pct, extraPx) {
+    if (!slide) return;
+    if (extraPx) {
+      slide.style.transform = 'translate3d(0,calc(' + pct + '% + ' + extraPx.toFixed(1) + 'px),0)';
+    } else {
+      slide.style.transform = 'translate3d(0,' + pct + '%,0)';
+    }
+  }
+
+  function syncSlots() {
+    if (!viewport || !state.items.length) return;
+    var keepIds = {};
+    var idxs = [state.curIndex - 1, state.curIndex, state.curIndex + 1];
+    for (var i = 0; i < idxs.length; i++) {
+      var idx = idxs[i];
+      if (idx < 0 || idx >= state.items.length) continue;
+      var it = state.items[idx];
+      keepIds[it.id] = 1;
+      var slide = getOrCreateSlide(it);
+      slide.classList.remove('is-dragging', 'is-animating');
+      slide.classList.toggle('is-active', idx === state.curIndex);
+      var offsetPct = (idx - state.curIndex) * 100;
+      setSlideOffset(slide, offsetPct, 0);
+      if (slide.parentNode !== viewport) {
+        viewport.appendChild(slide);
+      }
+      if (idx !== state.curIndex) {
+        pauseSlideVideo(slide);
+      }
+    }
+
+    var children = [].slice.call(viewport.children);
+    for (var c = 0; c < children.length; c++) {
+      var cid = parseInt(children[c].getAttribute('data-id') || '0', 10);
+      if (!keepIds[cid]) {
+        pauseSlideVideo(children[c]);
+        viewport.removeChild(children[c]);
+      }
+    }
+
+    // 限制缓存池大小，避免长滑内存累积
+    var pooledIds = Object.keys(slidePool);
+    if (pooledIds.length > 9) {
+      var curId = state.curId;
+      for (var k = 0; k < pooledIds.length; k++) {
+        var pid = parseInt(pooledIds[k], 10);
+        if (!keepIds[pid] && pid !== curId) {
+          pauseSlideVideo(slidePool[pid]);
+          delete slidePool[pid];
+          if ( Object.keys(slidePool).length <= 7 ) break;
+        }
+      }
+    }
+  }
+
+  function updateFavUi(isFav, itemId) {
+    if (!favBtn) return;
+    favBtn.style.display = 'flex';
+    favBtn.setAttribute('data-id', String(itemId));
+    favBtn.classList.toggle('is-fav', !!isFav);
+    favBtn.setAttribute('aria-pressed', isFav ? 'true' : 'false');
+    favBtn.setAttribute('aria-label', isFav ? '已特别收藏' : '加入特别收藏');
+    if (favTxt) favTxt.textContent = isFav ? '已星标' : '星标';
+  }
+
+  function updateHud() {
+    var item = currentItem();
+    if (!item) return;
+    if (metaEl) metaEl.style.display = 'block';
+    if (scrimEl) scrimEl.style.display = 'block';
+
+    if (avEl) {
+      avEl.classList.remove('hide');
+      var targetAv = item.avatar_url || ('/avatar/' + item.id);
+      if (avEl.getAttribute('src') !== targetAv) {
+        avEl.src = targetAv;
+      }
+    }
+    if (authorEl) authorEl.textContent = item.author_name || '未知作者';
+    if (platEl) {
+      platEl.className = 'imm-plat' + (item.platform ? (' t-' + item.platform) : '');
+      platEl.textContent = platformName(item.platform);
+      platEl.style.display = item.platform ? 'inline-flex' : 'none';
+    }
+    if (dateEl) {
+      var dt = (item.post_date || '').slice(0, 10);
+      dateEl.textContent = dt;
+      dateEl.style.display = dt ? 'inline' : 'none';
+    }
+    if (titleEl) titleEl.textContent = item.title || '无标题';
+    if (descEl) {
+      var hasDesc = !!(item.content && item.content.trim() && item.content.trim() !== (item.title || '').trim());
+      descEl.textContent = hasDesc ? item.content.trim() : '';
+      descEl.style.display = hasDesc ? '-webkit-box' : 'none';
+    }
+
+    updateFavUi(!!item.fav, item.id);
+    if (detailBtn) {
+      detailBtn.style.display = 'flex';
+      detailBtn.href = item.detail_url || ('/item/' + item.id);
+    }
+
+    var slide = slidePool[item.id];
+    updatePhotoPager(item, slide, photoState[item.id] || 0);
+
+    document.title = (item.title ? (item.title + ' - ') : '') + '沉浸浏览 - 拾光集';
+    try {
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', '/immersive?start=' + encodeURIComponent(String(item.id)));
+      }
+    } catch (_) {}
+  }
+
+  function preloadAssetUrl(url) {
+    if (!url || preloadedAssets[url]) return;
+    preloadedAssets[url] = 1;
+    var img = new Image();
+    img.decoding = 'async';
+    img.src = url;
+  }
+
+  function preloadItemAssets(item) {
+    if (!item) return;
+    if (item.avatar_url) preloadAssetUrl(item.avatar_url);
+    var m = splitMedia(item);
+    for (var i = 0; i < Math.min(m.imgs.length, 2); i++) {
+      preloadAssetUrl(m.imgs[i].url);
+    }
+  }
+
+  function preloadNeighborAssets() {
+    var offsets = [-1, 1, 2];
+    for (var i = 0; i < offsets.length; i++) {
+      var it = state.items[state.curIndex + offsets[i]];
+      if (it) preloadItemAssets(it);
+    }
+  }
+
+  function mergeItems(newList) {
+    if (!Array.isArray(newList) || !newList.length) return 0;
+    var map = {};
+    for (var i = 0; i < state.items.length; i++) {
+      map[state.items[i].id] = state.items[i];
+    }
+    var added = 0;
+    for (var j = 0; j < newList.length; j++) {
+      var it = newList[j];
+      if (!it || typeof it.id !== 'number') continue;
+      if (!map[it.id]) {
+        map[it.id] = it;
+        added++;
+      }
+    }
+    if (!added) return 0;
+    var merged = Object.keys(map).map(function(k) { return map[k]; });
+    merged.sort(function(a, b) { return b.id - a.id; });
+    state.items = merged;
+    for (var idx = 0; idx < state.items.length; idx++) {
+      if (state.items[idx].id === state.curId) {
+        state.curIndex = idx;
+        break;
+      }
+    }
+    return added;
+  }
+
+  function fetchNeighbors(dir) {
+    if (!state.items.length) return Promise.resolve(0);
+    if (dir === 'next') {
+      if (state.loadingNext || !state.hasMoreNext) return Promise.resolve(0);
+      state.loadingNext = true;
+      var oldestId = state.items[state.items.length - 1].id;
+      return fetch('/api/immersive/items?anchor=' + encodeURIComponent(oldestId) + '&dir=next&limit=' + FETCH_LIMIT, {
+        credentials: 'same-origin'
+      }).then(function(r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      }).then(function(data) {
+        var arr = (data && Array.isArray(data.items)) ? data.items : [];
+        if (arr.length < FETCH_LIMIT) state.hasMoreNext = false;
+        var added = mergeItems(arr);
+        state.loadingNext = false;
+        if (!state.animating && !state.dragging) syncSlots();
+        preloadNeighborAssets();
+        return added;
+      }).catch(function() {
+        state.loadingNext = false;
+        return 0;
+      });
+    } else {
+      if (state.loadingPrev || !state.hasMorePrev) return Promise.resolve(0);
+      state.loadingPrev = true;
+      var newestId = state.items[0].id;
+      return fetch('/api/immersive/items?anchor=' + encodeURIComponent(newestId) + '&dir=prev&limit=' + FETCH_LIMIT, {
+        credentials: 'same-origin'
+      }).then(function(r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      }).then(function(data) {
+        var arr = (data && Array.isArray(data.items)) ? data.items : [];
+        if (arr.length < FETCH_LIMIT) state.hasMorePrev = false;
+        var added = mergeItems(arr);
+        state.loadingPrev = false;
+        if (!state.animating && !state.dragging) syncSlots();
+        preloadNeighborAssets();
+        return added;
+      }).catch(function() {
+        state.loadingPrev = false;
+        return 0;
+      });
+    }
+  }
+
+  function ensureNeighbors() {
+    if (state.items.length - 1 - state.curIndex <= 2 && state.hasMoreNext) {
+      fetchNeighbors('next');
+    }
+    if (state.curIndex <= 1 && state.hasMorePrev) {
+      fetchNeighbors('prev');
+    }
+    preloadNeighborAssets();
+  }
+
+  function snapBackFromDrag() {
+    var idxs = [state.curIndex - 1, state.curIndex, state.curIndex + 1];
+    state.animating = true;
+    for (var i = 0; i < idxs.length; i++) {
+      var it = state.items[idxs[i]];
+      if (!it || !slidePool[it.id]) continue;
+      var s = slidePool[it.id];
+      s.classList.remove('is-dragging');
+      s.classList.add('is-animating');
+      setSlideOffset(s, (idxs[i] - state.curIndex) * 100, 0);
+    }
+    setTimeout(function() {
+      state.animating = false;
+      syncSlots();
+    }, ANIM_MS + 10);
+  }
+
+  function goStep(step) {
+    if (state.animating || !state.items.length) return;
+    var targetIdx = state.curIndex + step;
+    if (targetIdx < 0) {
+      if (state.dragging) {
+        state.dragging = false;
+        snapBackFromDrag();
+      }
+      if (state.hasMorePrev) {
+        fetchNeighbors('prev').then(function(added) {
+          if (added > 0 && !state.animating && !state.dragging) {
+            goStep(-1);
+          } else if (!state.hasMorePrev) {
+            showToast('已经是最新一条');
+          }
+        });
+      } else {
+        showToast('已经是最新一条');
+      }
+      return;
+    }
+    if (targetIdx >= state.items.length) {
+      if (state.dragging) {
+        state.dragging = false;
+        snapBackFromDrag();
+      }
+      if (state.hasMoreNext) {
+        fetchNeighbors('next').then(function(added) {
+          if (added > 0 && !state.animating && !state.dragging) {
+            goStep(1);
+          } else if (!state.hasMoreNext) {
+            showToast('已经到底了');
+          }
+        });
+      } else {
+        showToast('已经到底了');
+      }
+      return;
+    }
+
+    if (!state.dragging) {
+      syncSlots();
+      void viewport.offsetHeight;
+    }
+    state.dragging = false;
+    state.animating = true;
+
+    var oldItem = state.items[state.curIndex];
+    var newItem = state.items[targetIdx];
+    var oldSlide = slidePool[oldItem.id];
+    var newSlide = getOrCreateSlide(newItem);
+    if (newSlide.parentNode !== viewport) {
+      setSlideOffset(newSlide, step * 100, 0);
+      viewport.appendChild(newSlide);
+      void viewport.offsetHeight;
+    }
+
+    // 切走立即暂停上一个视频
+    pauseSlideVideo(oldSlide);
+
+    var mounted = [state.curIndex - 1, state.curIndex, state.curIndex + 1];
+    for (var i = 0; i < mounted.length; i++) {
+      var idx = mounted[i];
+      var it = state.items[idx];
+      if (!it || !slidePool[it.id]) continue;
+      var sl = slidePool[it.id];
+      sl.classList.remove('is-dragging');
+      sl.classList.add('is-animating');
+      setSlideOffset(sl, (idx - targetIdx) * 100, 0);
+    }
+
+    state.curIndex = targetIdx;
+    state.curId = newItem.id;
+    updateHud();
+    playSlideVideo(newSlide);
+
+    setTimeout(function() {
+      state.animating = false;
+      syncSlots();
+      ensureNeighbors();
+    }, ANIM_MS + 10);
+  }
+
+  // ── 收藏按钮：POST /api/fav/<id> ──
+  if (favBtn) {
+    favBtn.addEventListener('click', function(e) {
+      e.stopPropagation();
+      if (state.favBusy) return;
+      var item = currentItem();
+      if (!item) return;
+      var targetId = item.id;
+      state.favBusy = true;
+      favBtn.disabled = true;
+
+      fetch('/api/fav/' + encodeURIComponent(targetId), {
+        method: 'POST',
+        credentials: 'same-origin'
+      }).then(function(r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      }).then(function(data) {
+        if (data && data.ok) {
+          var on = !!data.fav;
+          for (var i = 0; i < state.items.length; i++) {
+            if (state.items[i].id === targetId) {
+              state.items[i].fav = on;
+              break;
+            }
+          }
+          if (currentItem() && currentItem().id === targetId) {
+            updateFavUi(on, targetId);
+          }
+          showToast(on ? '已加入特别收藏' : '已取消特别收藏');
+        }
+        state.favBusy = false;
+        favBtn.disabled = false;
+      }).catch(function() {
+        state.favBusy = false;
+        favBtn.disabled = false;
+        showToast('收藏操作失败，请重试');
+      });
+    });
+  }
+
+  // ── 触摸手势：上下滑切条目（阈值 ~60px 或快滑），多图左右滑切图 ──
+  (function bindTouch() {
+    var startX = 0, startY = 0, startTime = 0;
+    var axis = '';
+    var moved = false;
+    var activeTouch = false;
+
+    function isInteractiveControl(target) {
+      return !!(target && target.closest && target.closest('.imm-actions, .imm-top-hud, .imm-car-nav, .imm-empty-btn'));
+    }
+
+    stage.addEventListener('touchstart', function(e) {
+      if (state.animating || e.touches.length !== 1 || isInteractiveControl(e.target)) return;
+      activeTouch = true;
+      moved = false;
+      axis = '';
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      startTime = Date.now();
+    }, { passive: true });
+
+    stage.addEventListener('touchmove', function(e) {
+      if (!activeTouch || state.animating || e.touches.length !== 1) return;
+      var dx = e.touches[0].clientX - startX;
+      var dy = e.touches[0].clientY - startY;
+
+      if (!axis) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        axis = Math.abs(dy) >= Math.abs(dx) ? 'y' : 'x';
+      }
+
+      moved = true;
+      if (axis === 'y') {
+        if (e.cancelable) e.preventDefault();
+        if (!state.dragging) {
+          syncSlots();
+          state.dragging = true;
+        }
+        var effDy = dy;
+        var atTopEdge = (dy > 0 && state.curIndex === 0 && !state.hasMorePrev);
+        var atBotEdge = (dy < 0 && state.curIndex === state.items.length - 1 && !state.hasMoreNext);
+        if (atTopEdge || atBotEdge) {
+          effDy = dy * 0.28;
+        }
+        var idxs = [state.curIndex - 1, state.curIndex, state.curIndex + 1];
+        for (var i = 0; i < idxs.length; i++) {
+          var it = state.items[idxs[i]];
+          if (!it || !slidePool[it.id]) continue;
+          var sl = slidePool[it.id];
+          sl.classList.remove('is-animating');
+          sl.classList.add('is-dragging');
+          setSlideOffset(sl, (idxs[i] - state.curIndex) * 100, effDy);
+        }
+      } else if (axis === 'x') {
+        var cur = currentItem();
+        var m = splitMedia(cur);
+        if (m.vids.length === 0 && m.imgs.length > 1 && e.cancelable) {
+          e.preventDefault();
+        }
+      }
+    }, { passive: false });
+
+    function onTouchFinish(e) {
+      if (!activeTouch) return;
+      activeTouch = false;
+      if (!moved) return;
+      state.lastSwipeAt = Date.now();
+
+      var endTouch = e.changedTouches && e.changedTouches[0];
+      var dx = endTouch ? (endTouch.clientX - startX) : 0;
+      var dy = endTouch ? (endTouch.clientY - startY) : 0;
+      var dt = Math.max(1, Date.now() - startTime);
+
+      if (axis === 'y') {
+        var absDy = Math.abs(dy);
+        var velY = absDy / dt;
+        var triggered = absDy >= SWIPE_THRESHOLD || (absDy >= FLICK_MIN_PX && dt <= FLICK_MAX_MS && velY >= FLICK_MIN_VEL);
+        if (triggered) {
+          goStep(dy < 0 ? 1 : -1);
+        } else if (state.dragging) {
+          state.dragging = false;
+          snapBackFromDrag();
+        }
+      } else if (axis === 'x') {
+        var cur = currentItem();
+        var m = splitMedia(cur);
+        if (cur && m.vids.length === 0 && m.imgs.length > 1 && Math.abs(dx) >= 45) {
+          updatePhotoPager(cur, slidePool[cur.id], (photoState[cur.id] || 0) + (dx < 0 ? 1 : -1));
+        }
+      }
+    }
+
+    stage.addEventListener('touchend', onTouchFinish, { passive: true });
+    stage.addEventListener('touchcancel', function() {
+      activeTouch = false;
+      if (state.dragging) {
+        state.dragging = false;
+        snapBackFromDrag();
+      }
+    }, { passive: true });
+  })();
+
+  // ── 滚轮切换（兼容离散鼠标滚轮与触控板惯性） ──
+  (function bindWheel() {
+    var wheelAcc = 0;
+    var lastWheelEventAt = 0;
+    var lastSwitchAt = 0;
+
+    window.addEventListener('wheel', function(e) {
+      if (e.ctrlKey || e.metaKey) return;
+      if (e.cancelable) e.preventDefault();
+      var now = Date.now();
+      if (now - lastWheelEventAt > 180) {
+        wheelAcc = 0;
+      }
+      lastWheelEventAt = now;
+      if (state.animating || now - lastSwitchAt < 340) return;
+
+      wheelAcc += e.deltaY;
+      if (Math.abs(wheelAcc) >= 38) {
+        var dir = wheelAcc > 0 ? 1 : -1;
+        wheelAcc = 0;
+        lastSwitchAt = now;
+        goStep(dir);
+      }
+    }, { passive: false });
+  })();
+
+  // ── 键盘快捷键：↑ / ↓ / 空格 / Esc（多图支持 ← / →） ──
+  document.addEventListener('keydown', function(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    var tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    if (e.key === 'ArrowDown' || e.key === 'PageDown') {
+      e.preventDefault();
+      goStep(1);
+    } else if (e.key === 'ArrowUp' || e.key === 'PageUp') {
+      e.preventDefault();
+      goStep(-1);
+    } else if (e.key === ' ' || e.code === 'Space') {
+      if (tag === 'BUTTON' || tag === 'A') return;
+      e.preventDefault();
+      goStep(e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      exitImmersive(e);
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      var cur = currentItem();
+      if (!cur) return;
+      var m = splitMedia(cur);
+      if (m.vids.length === 0 && m.imgs.length > 1) {
+        e.preventDefault();
+        updatePhotoPager(cur, slidePool[cur.id], (photoState[cur.id] || 0) + (e.key === 'ArrowRight' ? 1 : -1));
+      }
+    }
+  });
+
+  // 页面切后台暂停视频，回前台恢复当前视频
+  document.addEventListener('visibilitychange', function() {
+    var cur = currentItem();
+    if (!cur || !slidePool[cur.id]) return;
+    if (document.hidden) {
+      pauseSlideVideo(slidePool[cur.id]);
+    } else {
+      playSlideVideo(slidePool[cur.id]);
+    }
+  });
+
+  // ── 首屏接管 SSR 节点并启动预加载 ──
+  (function boot() {
+    var first = state.items[0];
+    var ssrSlide = viewport.querySelector('.imm-slide[data-ssr="1"]');
+    if (ssrSlide && first && splitMedia(first).imgs.length <= 1) {
+      ssrSlide.removeAttribute('data-ssr');
+      slidePool[first.id] = ssrSlide;
+      var ssrVid = ssrSlide.querySelector('video.imm-video');
+      if (ssrVid) {
+        bindVideoCompatAndEvents(ssrVid, first.id);
+      }
+    } else if (ssrSlide) {
+      viewport.removeChild(ssrSlide);
+    }
+    syncSlots();
+    updateHud();
+    playSlideVideo(slidePool[first.id]);
+    ensureNeighbors();
+  })();
+})();
+</script>
+</body>
+</html>

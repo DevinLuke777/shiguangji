@@ -4,10 +4,11 @@
 封装所有 SQLite 操作，替代散落的裸连接。
 """
 import os
+import posixpath
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Generator, Tuple
+from typing import Optional, List, Dict, Any, Generator, Tuple, Iterable, Set
 from config import DB_PATH
 from logger import log
 
@@ -36,6 +37,56 @@ def db_cursor() -> Generator[sqlite3.Cursor, None, None]:
         conn.close()
 
 
+_FAVORITES_DDL = """
+    CREATE TABLE IF NOT EXISTS favorites (
+        item_id INTEGER PRIMARY KEY,
+        created_at TEXT DEFAULT (datetime('now','localtime'))
+    )
+"""
+
+
+def ensure_favorites_table(conn: Optional[sqlite3.Connection] = None) -> None:
+    """确保 favorites 表存在（延迟创建，调用入口自保，不改写现有 items 表）"""
+    if conn is not None:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='favorites'"
+        ).fetchone()
+        if not exists:
+            conn.execute(_FAVORITES_DDL)
+            conn.commit()
+        return
+    with db_cursor() as cur:
+        cur.execute(_FAVORITES_DDL)
+
+
+_HISTORY_DDL = """
+    CREATE TABLE IF NOT EXISTS history (
+        item_id INTEGER PRIMARY KEY,
+        viewed_at TEXT DEFAULT (datetime('now','+8 hours'))
+    )
+"""
+_HISTORY_INDEX_DDL = """
+    CREATE INDEX IF NOT EXISTS idx_history_viewed_at ON history(viewed_at DESC)
+"""
+_HISTORY_MAX_ROWS = 500
+
+
+def ensure_history_table(conn: Optional[sqlite3.Connection] = None) -> None:
+    """确保 history 表存在（延迟创建，调用入口自保，不改写现有 items 表）"""
+    if conn is not None:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history'"
+        ).fetchone()
+        if not exists:
+            conn.execute(_HISTORY_DDL)
+            conn.execute(_HISTORY_INDEX_DDL)
+            conn.commit()
+        return
+    with db_cursor() as cur:
+        cur.execute(_HISTORY_DDL)
+        cur.execute(_HISTORY_INDEX_DDL)
+
+
 def init_db() -> None:
     """初始化数据库表结构"""
     with db_cursor() as cur:
@@ -59,6 +110,9 @@ def init_db() -> None:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_platform ON items(platform)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_date ON items(post_date)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_author ON items(author_name)")
+        cur.execute(_FAVORITES_DDL)
+        cur.execute(_HISTORY_DDL)
+        cur.execute(_HISTORY_INDEX_DDL)
         # media_type 索引需等迁移补列后再建，见 ensure_indexes()
     log.info("数据库初始化完成")
 
@@ -71,6 +125,166 @@ def ensure_indexes() -> None:
             cur.execute("CREATE INDEX IF NOT EXISTS idx_media_type ON items(media_type)")
 
 
+def add_favorite(item_id: int) -> bool:
+    """添加特别收藏（幂等：已收藏时保留原记录不报错）"""
+    conn = get_conn()
+    try:
+        ensure_favorites_table(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO favorites (item_id) VALUES (?)",
+            (item_id,),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def remove_favorite(item_id: int) -> bool:
+    """取消特别收藏（幂等：未收藏时调用不报错）"""
+    conn = get_conn()
+    try:
+        ensure_favorites_table(conn)
+        conn.execute("DELETE FROM favorites WHERE item_id=?", (item_id,))
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def toggle_favorite(item_id: int) -> bool:
+    """切换特别收藏状态，返回切换后的布尔状态（True=已收藏，False=已取消）"""
+    conn = get_conn()
+    try:
+        ensure_favorites_table(conn)
+        cur = conn.execute("DELETE FROM favorites WHERE item_id=?", (item_id,))
+        if cur.rowcount > 0:
+            conn.commit()
+            return False
+        conn.execute(
+            "INSERT OR IGNORE INTO favorites (item_id) VALUES (?)",
+            (item_id,),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def is_favorite(item_id: int) -> bool:
+    """检查条目是否已特别收藏"""
+    conn = get_conn()
+    try:
+        ensure_favorites_table(conn)
+        row = conn.execute(
+            "SELECT 1 FROM favorites WHERE item_id=?",
+            (item_id,),
+        ).fetchone()
+        return bool(row)
+    finally:
+        conn.close()
+
+
+def favorite_ids(item_ids: Optional[Iterable[int]] = None) -> Set[int]:
+    """返回已收藏的 item_id 集合；传入 item_ids 时仅返回其中的已收藏 ID"""
+    ids: Optional[List[int]] = None
+    if item_ids is not None:
+        ids = list(dict.fromkeys(item_ids))
+        if not ids:
+            return set()
+    conn = get_conn()
+    try:
+        ensure_favorites_table(conn)
+        if ids is None:
+            rows = conn.execute("SELECT item_id FROM favorites").fetchall()
+        else:
+            placeholders = ",".join("?" for _ in ids)
+            rows = conn.execute(
+                f"SELECT item_id FROM favorites WHERE item_id IN ({placeholders})",
+                ids,
+            ).fetchall()
+        return {r[0] for r in rows}
+    finally:
+        conn.close()
+
+
+def record_view(item_id: int, max_rows: int = _HISTORY_MAX_ROWS) -> None:
+    """记录条目浏览历史（upsert 更新浏览时间，并裁剪保留最近 500 条）"""
+    conn = get_conn()
+    try:
+        ensure_history_table(conn)
+        conn.execute(
+            """
+            INSERT INTO history (item_id, viewed_at)
+            VALUES (?, datetime('now','+8 hours'))
+            ON CONFLICT(item_id) DO UPDATE SET viewed_at = datetime('now','+8 hours')
+            """,
+            (item_id,),
+        )
+        if max_rows > 0:
+            conn.execute(
+                """
+                DELETE FROM history
+                WHERE item_id NOT IN (
+                    SELECT item_id FROM history
+                    ORDER BY viewed_at DESC, (item_id = ?) DESC, item_id DESC
+                    LIMIT ?
+                )
+                """,
+                (item_id, max_rows),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_history(limit: int = 100) -> List[Dict[str, Any]]:
+    """获取浏览历史（按 viewed_at DESC 倒序，联表 items 过滤已删除条目）"""
+    if limit <= 0:
+        return []
+    conn = get_conn()
+    try:
+        ensure_history_table(conn)
+        rows = conn.execute(
+            """
+            SELECT i.id, i.title, i.platform, i.media_type, i.author_name,
+                   i.cover_path, i.local_path, i.created_at, h.viewed_at
+            FROM history h
+            INNER JOIN items i ON i.id = h.item_id
+            ORDER BY h.viewed_at DESC, h.item_id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_random_item_id() -> Optional[int]:
+    """从 items 随机返回一个条目 ID，空库返回 None"""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT id FROM items ORDER BY RANDOM() LIMIT 1"
+        ).fetchone()
+        return int(row[0]) if row else None
+    finally:
+        conn.close()
+
+
 def query_items(
     q: str = "",
     platform: str = "",
@@ -80,43 +294,67 @@ def query_items(
     direction: str = "desc",
     page: int = 1,
     per_page: int = 40,
+    fav_only: bool = False,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """
-    查询条目，支持搜索/筛选/排序/分页。
-    返回 (items, total_count)
+    查询条目，支持搜索/筛选/排序/分页/特别收藏过滤。
+    返回 (items, total_count)，每项均包含 fav 布尔字段。
     """
     where_parts: List[str] = []
     params: List[Any] = []
 
     if q:
-        where_parts.append("(title LIKE ? OR author_name LIKE ? OR content LIKE ?)")
+        where_parts.append("(i.title LIKE ? OR i.author_name LIKE ? OR i.content LIKE ?)")
         params.extend([f"%{q}%", f"%{q}%", f"%{q}%"])
     if platform:
-        where_parts.append("platform=?")
+        where_parts.append("i.platform=?")
         params.append(platform)
     if author:
-        where_parts.append("author_name=?")
+        where_parts.append("i.author_name=?")
         params.append(author)
     if media in ("image", "video"):
-        where_parts.append("media_type=?")
+        where_parts.append("i.media_type=?")
         params.append(media)
 
     where_sql = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
 
     # 排序
-    sort_col = "post_date" if sort == "post" else "created_at"
+    sort_col = "i.post_date" if sort in ("posted", "post") else "i.created_at"
     sort_dir = "ASC" if direction == "asc" else "DESC"
-    null_handling = f"({sort_col} IS NULL OR {sort_col}='') ASC," if sort_col == "post_date" else ""
+    null_handling = f"({sort_col} IS NULL OR {sort_col}='') ASC," if sort_col == "i.post_date" else ""
 
-    # 总数
+    join_sql = (
+        "INNER JOIN favorites f ON f.item_id = i.id"
+        if fav_only
+        else "LEFT JOIN favorites f ON f.item_id = i.id"
+    )
+    fav_expr = "1" if fav_only else "(f.item_id IS NOT NULL)"
+
+    # 总数与分页数据
     conn = get_conn()
     try:
-        total = conn.execute(f"SELECT COUNT(*) FROM items{where_sql}", params).fetchone()[0]
+        ensure_favorites_table(conn)
+        if fav_only:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM items i {join_sql}{where_sql}", params
+            ).fetchone()[0]
+        else:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM items i{where_sql}", params
+            ).fetchone()[0]
 
         offset = (page - 1) * per_page
-        sql = f"SELECT * FROM items{where_sql} ORDER BY {null_handling} {sort_col} {sort_dir} LIMIT ? OFFSET ?"
+        sql = (
+            f"SELECT i.*, {fav_expr} AS _is_fav FROM items i {join_sql}{where_sql} "
+            f"ORDER BY {null_handling} {sort_col} {sort_dir}, i.id {sort_dir} "
+            f"LIMIT ? OFFSET ?"
+        )
         rows = conn.execute(sql, params + [per_page, offset]).fetchall()
-        items = [dict(r) for r in rows]
+        items = []
+        for r in rows:
+            d = dict(r)
+            d["fav"] = bool(d.pop("_is_fav", 0))
+            items.append(d)
     finally:
         conn.close()
 
@@ -206,6 +444,83 @@ def delete_item(item_id: int) -> Optional[str]:
         conn.execute("DELETE FROM items WHERE id=?", (item_id,))
         conn.commit()
         return row[0]
+    finally:
+        conn.close()
+
+
+def normalize_local_path(path: Optional[str], media_root: str = "") -> str:
+    """local_path 的引用比较键（只用于保护判断，不用于定位要删的目录）：
+    反斜杠当分隔符、折叠多余的 / 和 ./、解析 ..；首尾空白是路径的一部分，不去掉。
+    媒体根下的绝对路径转成相对路径；媒体根本身或其祖先返回 "."（视为覆盖一切）。
+    """
+    if path is None:
+        return ""
+    s = str(path).replace("\\", "/")
+    if not s:
+        return ""
+    s = posixpath.normpath(s)
+    if s.startswith("/") and media_root:
+        for root in {os.path.abspath(media_root), os.path.realpath(media_root)}:
+            root = posixpath.normpath(root.replace("\\", "/"))
+            if s == root or root.startswith(s.rstrip("/") + "/"):
+                return "."
+            if s.startswith(root + "/"):
+                return s[len(root) + 1:]
+    return s
+
+
+def paths_overlap(a: Optional[str], b: Optional[str], media_root: str = "") -> bool:
+    """两个 local_path 是否指向同一目录或互为父子目录（删除其一会伤到另一方的文件）"""
+    a = normalize_local_path(a, media_root)
+    b = normalize_local_path(b, media_root)
+    if not a or not b:
+        return False
+    if a == "." or b == ".":
+        return True
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+@contextmanager
+def delete_items_tx(item_ids, media_root: str = "") -> Generator[List[str], None, None]:
+    """在一个 SQLite 写事务（BEGIN IMMEDIATE）里删除条目。
+
+    yield 已无任何剩余条目引用（含等价路径、父子路径）的原始 local_path 列表（按原值去重）。
+    调用方应在 with 块内处理这些目录：此时仍持有写锁，其他写入者无法插入引用同一目录的新条目。
+    with 块正常结束才提交；块内或提交时出错则回滚，条目全部保留。
+    重复 ID 只处理一次，不存在的 ID 忽略。
+    """
+    ids = list(dict.fromkeys(item_ids))
+    conn = get_conn()
+    conn.isolation_level = None  # 手动控制事务
+    conn.create_function("sgj_paths_overlap", 2,
+                         lambda a, b: int(paths_overlap(a, b, media_root)))
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        deleted = []
+        for item_id in ids:
+            row = conn.execute("SELECT local_path FROM items WHERE id=?", (item_id,)).fetchone()
+            if row is None:
+                continue
+            conn.execute("DELETE FROM items WHERE id=?", (item_id,))
+            deleted.append(row[0])
+
+        orphans, free = [], {}
+        for raw in deleted:
+            key = normalize_local_path(raw, media_root)
+            if not key:
+                continue
+            if key not in free:
+                free[key] = not conn.execute(
+                    "SELECT 1 FROM items WHERE sgj_paths_overlap(local_path, ?) LIMIT 1", (raw,)
+                ).fetchone()
+            if free[key] and raw not in orphans:
+                orphans.append(raw)
+
+        yield orphans
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 

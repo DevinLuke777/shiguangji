@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}收藏健康检查 - 拾光集{% endblock %}
+{% block content %}
+{% set issues = report['categories']|selectattr('count','gt',0)|list %}
+{% set normal = report['categories']|selectattr('count','eq',0)|list %}
+<div class="health-page">
+  <a class="back" href="/">← 返回列表</a>
+  <div class="health-head">
+    <div class="health-head-info">
+      <h1 class="health-title">收藏健康检查</h1>
+      {% if report['total'] %}<div class="health-time">{{ report['computed_at'] }}（北京时间）</div>{% endif %}
+    </div>
+    <a class="health-refresh" href="/health?fresh=1">重新检查</a>
+  </div>
+  {% if not report['total'] %}
+  <div class="no-result">还没有收藏　<a href="/">去入库</a></div>
+  {% elif report['issue_total'] == 0 %}
+  <p class="health-summary">已检查 {{ report['total'] }} 条收藏，未发现问题</p>
+  {% else %}
+  <p class="health-summary"><strong>发现 {{ report['issue_total'] }} 个问题</strong>已检查 {{ report['total'] }} 条收藏 · {{ issues|length }} 类异常</p>
+  <nav class="issue-links">
+    {% for cat in issues %}<a href="#cat-{{ cat['key'] }}">{{ cat['label'] }}（{{ cat['count'] }}）</a>{% endfor %}
+  </nav>
+  {% if normal %}<p class="health-time">检查正常　{{ normal|map(attribute='label')|join('、') }}</p>{% endif %}
+  <div class="health-sections">
+    {% for cat in issues %}
+    <section class="health-section" id="cat-{{ cat['key'] }}">
+      <div class="health-sec-head">
+        <div class="health-sec-title-wrap">
+          <h2 class="health-sec-title">{{ cat['label'] }}</h2>
+          <span class="health-sec-badge">{{ cat['count'] }} 条</span>
+        </div>
+        {% if cat['count'] > cat['items']|length %}
+        <span class="health-sec-limit">仅展示前 {{ cat['items']|length }} 条样例</span>
+        {% endif %}
+      </div>
+      <div class="health-list">
+        {% for it in cat['items'] %}
+        <a class="health-item" href="/item/{{ it['id'] }}">
+          <div class="health-item-main">
+            <div class="health-item-top">
+              <span class="health-item-id">#{{ it['id'] }}</span>
+              <span>{{ '推特' if it['platform'] == 'X' else (it['platform'] or '未知') }}</span>
+              <span class="health-item-title">{{ it['title'] or '无标题' }}</span>
+            </div>
+            {% if it.get('reason') %}<div class="health-item-reason">{{ it['reason'] }}</div>{% endif %}
+          </div>
+          <span class="health-item-go" aria-hidden="true">›</span>
+        </a>
+        {% endfor %}
+      </div>
+    </section>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

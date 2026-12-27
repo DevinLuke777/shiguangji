@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}浏览历史 - 拾光集{% endblock %}
+{% block content %}
+<div class="history-page">
+  <div class="history-head">
+    <div>
+      <h1 class="history-head-title">浏览历史</h1>
+      {% if items %}<div class="history-head-sub">最近浏览 {{ items|length }} 条</div>{% endif %}
+    </div>
+    <a class="rand-next-btn" href="/random" title="随机看一条">{{ icon('random') }} 随机看一条</a>
+  </div>
+  {% if not items %}
+  <div class="no-result history-empty">还没有浏览记录</div>
+  {% else %}
+  <div class="history-list">
+    {% for it in items %}
+    <a class="history-card" href="/item/{{ it['id'] }}">
+      <div class="history-thumb">
+        {% if it['thumb_path'] %}
+        <img src="{{ url_for('media', relpath=it['thumb_path']) }}" alt="" loading="lazy" decoding="async" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex'">
+        {% endif %}
+        <div class="history-empty-thumb" {% if it['thumb_path'] %}style="display:none"{% endif %}>{{ icon('image') }}</div>
+        {% if it['media_type'] == 'video' %}<span class="history-play" aria-label="视频">{{ icon('video') }}</span>{% endif %}
+      </div>
+      <div class="history-body">
+        <div class="history-title">{{ it['title'] or '无标题' }}</div>
+        <div class="history-meta">
+          <span class="history-author">{{ it['author_name'] or '未知作者' }}</span> · {{ '推特' if it['platform'] == 'X' else it['platform'] }}
+        </div>
+        <div class="history-time">{{ it['viewed_at'][:19] if it['viewed_at'] else '' }}</div>
+      </div>
+    </a>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

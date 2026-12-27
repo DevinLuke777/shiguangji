@@ -12,17 +12,35 @@
 <link rel="manifest" href="/static/site.webmanifest">
 <meta name="theme-color" content="#35566B">
 <title>{% block title %}拾光集{% endblock %}</title>
-<link rel="stylesheet" href="/static/css/main.css">
+<link rel="stylesheet" href="/static/css/main.css?v={{ css_version }}">
 </head>
 <body>
+{% macro icon(name) -%}
+{% set paths = {
+'browse':'M3 3h7v10H3zM14 3h7v6h-7zM3 17h7v4H3zM14 13h7v8h-7z',
+'queue':'M8 5h13M8 12h13M8 19h13M3 5h1M3 12h1M3 19h1',
+'stats':'M4 20V10h4v10zm6 0V4h4v16zm6 0v-7h4v7z',
+'manage':'M3 5l2 2 4-4M12 6h9M3 13l2 2 4-4M12 14h9M12 20h9',
+'history':'M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v6l4 2',
+'expand':'M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6',
+'health':'M2 12h5l3-8 4 16 3-8h5',
+'random':'M3 6h3c5 0 7 12 12 12h3m-3-3 3 3-3 3M3 18h3q2 0 4-3m4-6q2-3 4-3h3m-3-3 3 3-3 3',
+'search':'M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0zm-2 6 6 6',
+'image':'M3 4h18v16H3zM3 17l5-5 4 4 4-6 5 6M8 8h1',
+'video':'M2 6h13v12H2zM15 10l7-4v12l-7-4z',
+'star':'M12 2l3 6.5 7 1-5 5 1.2 7-6.2-3.4-6.2 3.4L7 14.5l-5-5 7-1z',
+'delete':'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7'} %}
+<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="{{ paths[name] }}"/></svg>
+{%- endmacro %}
 {% block content %}{% endblock %}
 <div class="app-ver">拾光集 v{{ app_version }}</div>
 {% block tabbar %}
 <nav class="tabbar">
-  <a href="/" class="titem {% if active_tab == 'index' %}on{% endif %}"><span class="tic">🏠</span>浏览</a>
-  <a href="/queue" class="titem {% if active_tab == 'queue' %}on{% endif %}"><span class="tic">📥</span>队列</a>
-  <a href="/stats" class="titem {% if active_tab == 'stats' %}on{% endif %}"><span class="tic">📊</span>统计</a>
-  <a href="/?mode=manage" class="titem {% if active_tab == 'manage' %}on{% endif %}"><span class="tic">🗑️</span>管理</a>
+  <a href="/" class="titem {% if active_tab == 'index' %}on{% endif %}"><span class="tic">{{ icon('browse') }}</span>浏览</a>
+  <a href="/queue" class="titem {% if active_tab == 'queue' %}on{% endif %}"><span class="tic">{{ icon('queue') }}</span>队列</a>
+  <a href="/stats" class="titem {% if active_tab == 'stats' %}on{% endif %}"><span class="tic">{{ icon('stats') }}</span>统计</a>
+  <a href="/?mode=manage" class="titem {% if active_tab == 'manage' %}on{% endif %}"><span class="tic">{{ icon('manage') }}</span>管理</a>
+  <a href="/history" class="titem {% if active_tab == 'history' %}on{% endif %}"><span class="tic">{{ icon('history') }}</span>历史</a>
 </nav>
 {% endblock %}
 {% block scripts %}{% endblock %}

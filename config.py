@@ -15,6 +15,13 @@ DB_PATH = os.environ.get("DB_PATH", str(BASE_DIR / "media_library.db"))
 # ── 媒体根目录 ──────────────────────────────────────
 MEDIA_ROOT = os.environ.get("MEDIA_ROOT", str(BASE_DIR / "media"))
 
+# ── 视频兼容转码缓存目录 ────────────────────────────
+# 默认与 DB 同目录（如 /app/media_library.db -> /app/compat_cache），容器已挂载该目录
+COMPAT_CACHE_DIR = os.environ.get("COMPAT_CACHE_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(DB_PATH)),
+    "compat_cache",
+)
+
 # ── 队列文件 ────────────────────────────────────────
 QUEUE_FILE = os.environ.get("QUEUE_FILE", os.path.join(MEDIA_ROOT, "_queue.json"))
 QUEUE_LOCK = os.path.join(MEDIA_ROOT, "_queue.lock")

@@ -8,12 +8,17 @@
 """
 import argparse
 import json
+import math
 import os
 import re
+import subprocess
+import sys
+import urllib.error
 import urllib.request
 import urllib.parse
-from datetime import datetime
-from config import DB_PATH, MEDIA_ROOT, LITE_PARSER_URL, BARK_URL, UA_MOBILE
+from datetime import datetime, timezone, timedelta
+from typing import Optional
+from config import DB_PATH, MEDIA_ROOT, LITE_PARSER_URL, BARK_URL, UA_MOBILE, UA_DESKTOP, PROXY_URL
 from db import (get_conn, insert_item, get_item_by_url, get_item_by_fingerprint,
                 get_item_by_content_key, item_exists_by_path, is_path_referenced)
 from utils import (parse_xhs_meta, download_avatar_local, media_fingerprint,
@@ -32,23 +37,215 @@ def fetch(url: str, timeout: int = 20, referer: str = None, extra_headers: dict 
     return urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "ignore")
 
 
+# ─── 时间解析纯函数 ──────────────────────────────────
+
+TZ_BEIJING = timezone(timedelta(hours=8))
+_DOUYIN_MIN_DT = datetime(2018, 1, 1, 0, 0, 0, tzinfo=TZ_BEIJING)
+
+_EN_WEEKDAYS = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+_EN_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+
+_DY_URL_ID_RE = re.compile(r"/(?:share/)?(?:video|note)/(\d{15,})")
+_DY_19_PATTERNS = (
+    re.compile(r"/(?:share/)?(?:video|note|slides)/(\d{19})(?!\d)"),
+    re.compile(r'\\?"aweme_?[iI]d\\?"\s*:\s*\\?"?(\d{19})(?!\d)'),
+    re.compile(r"\\?/(?:share\\?/)?(?:video|note|slides)\\?/(\d{19})(?!\d)"),
+    re.compile(r"[?&](?:modal_id|aweme_id|item_ids|vid)=(\d{19})(?!\d)"),
+)
+
+
+def ts_to_beijing(ts) -> Optional[str]:
+    """Unix 秒时间戳(UTC) → 北京时间 '%Y-%m-%d %H:%M:%S'；非法输入返回 None"""
+    if ts is None or isinstance(ts, bool):
+        return None
+    try:
+        if isinstance(ts, int):
+            sec = ts
+        elif isinstance(ts, float):
+            if math.isnan(ts) or math.isinf(ts):
+                return None
+            sec = int(ts)
+        elif isinstance(ts, str):
+            s = ts.strip()
+            if not s:
+                return None
+            val = float(s)
+            if math.isnan(val) or math.isinf(val):
+                return None
+            sec = int(val)
+        else:
+            return None
+        return datetime.fromtimestamp(sec, tz=TZ_BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def douyin_time_from_id(aweme_id) -> Optional[str]:
+    """抖音 19 位作品 ID（id>>32 为 UTC 秒）→ 北京时间 '%Y-%m-%d %H:%M:%S'；越界或非法返回 None"""
+    if aweme_id is None or isinstance(aweme_id, bool):
+        return None
+    if isinstance(aweme_id, int):
+        if aweme_id <= 0:
+            return None
+        s = str(aweme_id)
+    elif isinstance(aweme_id, str):
+        s = aweme_id.strip()
+    else:
+        return None
+    if len(s) != 19 or not s.isdigit():
+        return None
+    ts = int(s) >> 32
+    try:
+        dt = datetime.fromtimestamp(ts, tz=TZ_BEIJING)
+    except (ValueError, OverflowError, OSError):
+        return None
+    if dt < _DOUYIN_MIN_DT or dt > datetime.now(TZ_BEIJING) + timedelta(days=1):
+        return None
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def extract_douyin_id_from_text(text: str) -> Optional[str]:
+    """从重定向最终 URL 或响应 HTML 中提取 19 位 aweme_id"""
+    if not text or not isinstance(text, str):
+        return None
+    for rx in _DY_19_PATTERNS:
+        m = rx.search(text)
+        if m:
+            return m.group(1)
+    return None
+
+
+def parse_fxtwitter_time(created_at) -> Optional[str]:
+    """解析 fxtwitter created_at（如 'Mon Dec 07 14:15:31 +0000 2026'）→ 北京时间 '%Y-%m-%d %H:%M:%S'"""
+    if not created_at or not isinstance(created_at, str):
+        return None
+    s = created_at.strip()
+    if not s:
+        return None
+    parts = s.split()
+    if len(parts) == 6:
+        wk, mon_s, day_s, time_s, tz_s, year_s = parts
+        if (
+            wk.rstrip(",") in _EN_WEEKDAYS
+            and mon_s in _EN_MONTHS
+            and day_s.isdigit()
+            and year_s.isdigit()
+            and len(year_s) == 4
+        ):
+            try:
+                num_str = f"{year_s}-{_EN_MONTHS[mon_s]:02d}-{int(day_s):02d} {time_s} {tz_s}"
+                dt = datetime.strptime(num_str, "%Y-%m-%d %H:%M:%S %z")
+                return dt.astimezone(TZ_BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return None
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        if "T" in iso or (" " in iso and ("+" in iso[10:] or "-" in iso[10:])):
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is not None:
+                return dt.astimezone(TZ_BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        pass
+    return None
+
+
+def parse_yt_timestamp(ts_or_meta) -> Optional[str]:
+    """解析 yt-dlp JSON 的 timestamp（秒，支持秒数或含 timestamp 的 dict）→ 北京时间 '%Y-%m-%d %H:%M:%S'"""
+    ts = ts_or_meta.get("timestamp") if isinstance(ts_or_meta, dict) else ts_or_meta
+    if ts is None or isinstance(ts, bool):
+        return None
+    try:
+        if isinstance(ts, str):
+            s = ts.strip()
+            if not s:
+                return None
+            val = float(s)
+        elif isinstance(ts, (int, float)):
+            val = float(ts)
+        else:
+            return None
+        if math.isnan(val) or math.isinf(val) or val <= 0:
+            return None
+        return ts_to_beijing(int(val))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
 # ─── 元数据抓取 ──────────────────────────────────────
 
 def get_meta_xiaohongshu(url: str) -> dict:
-    """小红书：页面 JSON 抓 title/author/desc/time（复用 utils.parse_xhs_meta）"""
+    """小红书：页面 JSON 抓 title/desc/time（复用 utils.parse_xhs_meta；不回填无绑定作者/头像）"""
     html = fetch(url)
     meta = parse_xhs_meta(html)
     return {
         "title": meta["title"][:100] if meta["title"] else None,
-        "author_name": meta["author_name"],
-        "author_avatar": meta["author_avatar"],
+        "author_name": None,
+        "author_avatar": None,
         "content": meta["content"],
         "post_time": meta["post_time"],
     }
 
 
+def _resolve_douyin_post_time(url: str) -> Optional[str]:
+    """从抖音链接（或 v.douyin.com 短链重定向目标/HTML）提取 aweme_id 并解算 post_time"""
+    if not url or not isinstance(url, str):
+        return None
+    try:
+        m = _DY_URL_ID_RE.search(url)
+        if m:
+            return douyin_time_from_id(m.group(1))
+
+        u = ("https:" + url) if url.startswith("//") else url
+        host = (urllib.parse.urlparse(u).hostname or "").lower()
+        if host != "v.douyin.com":
+            return None
+
+        req = urllib.request.Request(u, headers={"User-Agent": UA_MOBILE or UA_DESKTOP})
+        final_url = ""
+        html = ""
+        try:
+            resp = urllib.request.urlopen(req, timeout=10)
+            try:
+                final_url = resp.geturl() if hasattr(resp, "geturl") else getattr(resp, "url", "")
+                aweme_id = (
+                    extract_douyin_id_from_text(final_url)
+                    or extract_douyin_id_from_text(urllib.parse.unquote(final_url or ""))
+                )
+                if aweme_id:
+                    return douyin_time_from_id(aweme_id)
+                raw = resp.read()
+                if isinstance(raw, (bytes, bytearray)):
+                    html = raw.decode("utf-8", "ignore")
+                elif isinstance(raw, str):
+                    html = raw
+            finally:
+                if hasattr(resp, "close"):
+                    resp.close()
+        except urllib.error.HTTPError as e:
+            final_url = e.geturl() or ""
+            aweme_id = (
+                extract_douyin_id_from_text(final_url)
+                or extract_douyin_id_from_text(urllib.parse.unquote(final_url))
+            )
+            if aweme_id:
+                return douyin_time_from_id(aweme_id)
+            try:
+                html = e.read().decode("utf-8", "ignore")
+            except Exception:
+                html = ""
+
+        aweme_id = extract_douyin_id_from_text(html)
+        return douyin_time_from_id(aweme_id) if aweme_id else None
+    except Exception:
+        return None
+
+
 def get_meta_douyin(url: str) -> dict:
-    """抖音：走轻解析 API 拿 title/author"""
+    """抖音：走轻解析 API 拿 title/author，并从作品 ID 解算 post_time"""
+    res = {}
     try:
         enc = urllib.parse.quote(url, safe="")
         api = f"{LITE_PARSER_URL}/video/share/url/parse?url={enc}"
@@ -56,9 +253,14 @@ def get_meta_douyin(url: str) -> dict:
         data = d.get("data") or {}
         author = (data.get("author") or {}).get("name")
         avatar = (data.get("author") or {}).get("avatar")
-        return {"title": data.get("title"), "author_name": author, "author_avatar": avatar}
+        res = {"title": data.get("title"), "author_name": author, "author_avatar": avatar}
     except Exception:
-        return {}
+        res = {}
+
+    post_time = _resolve_douyin_post_time(url)
+    if post_time:
+        res["post_time"] = post_time
+    return res
 
 
 def get_meta_weibo(url: str) -> dict:
@@ -89,37 +291,79 @@ def get_meta_weibo(url: str) -> dict:
 
 
 def get_meta_tiktok(url: str) -> dict:
-    """TikTok：tikwm API"""
+    """TikTok：yt-dlp JSON 元数据"""
+    if not url or not isinstance(url, str):
+        return {}
     try:
-        api = f"https://www.tikwm.com/api/?url={urllib.parse.quote(url, safe='')}"
-        d = json.loads(fetch(api, timeout=25))
-        if d.get("code") == 0:
-            data = d.get("data") or {}
-            author = data.get("author") or {}
-            post_time = None
-            ct = data.get("create_time")
-            if ct:
-                post_time = datetime.fromtimestamp(int(ct)).strftime("%Y-%m-%d %H:%M:%S")
-            return {"title": data.get("title") or data.get("content_desc"),
-                    "author_name": author.get("nickname") or author.get("unique_id"),
-                    "author_avatar": author.get("avatar") or data.get("origin_cover"),
-                    "post_time": post_time}
+        r = subprocess.run(
+            [
+                sys.executable, "-m", "yt_dlp",
+                "--no-warnings", "--skip-download", "-J",
+                "--proxy", PROXY_URL, url,
+            ],
+            env={
+                **os.environ,
+                "PYTHONPATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+                + os.pathsep + os.environ.get("PYTHONPATH", ""),
+            },
+            capture_output=True,
+            timeout=90,
+        )
+        rc = getattr(r, "returncode", 0)
+        if isinstance(rc, int) and rc != 0:
+            return {}
+        raw = r.stdout
+        if not raw:
+            return {}
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", "ignore")
+        d = json.loads(raw)
+        if not isinstance(d, dict):
+            return {}
+        return {
+            "title": d.get("title"),
+            "author_name": d.get("uploader"),
+            "post_time": parse_yt_timestamp(d),
+        }
     except Exception:
-        pass
-    return {}
+        return {}
+
+
+def _extract_x_user_status(url: str) -> Optional[tuple]:
+    """从 X/Twitter URL 提取 (user, status_id)"""
+    if not url or not isinstance(url, str):
+        return None
+    u = ("https:" + url) if url.startswith("//") else url
+    path = urllib.parse.urlparse(u).path or ""
+    m = re.search(r"/(?:i/web|([^/]+))/status/(\d+)", path)
+    if not m:
+        return None
+    return (m.group(1) or "i"), m.group(2)
 
 
 def get_meta_x(url: str) -> dict:
-    """X/Twitter：yt-dlp --dump-json 元数据"""
-    import subprocess
+    """X/Twitter：fxtwitter API 元数据"""
+    pair = _extract_x_user_status(url)
+    if not pair:
+        return {}
+    user, status_id = pair
     try:
-        r = subprocess.run(["yt-dlp", "--dump-json", "--no-warnings", url],
-                           capture_output=True, text=True, timeout=60,
-                           env={**os.environ, "PATH": os.environ.get("PATH", "")})
-        d = json.loads(r.stdout)
-        title = (d.get("title") or "").split(" - ", 1)[-1]
-        return {"title": title[:100], "author_name": d.get("uploader"),
-                "author_avatar": d.get("thumbnail"), "content": None}
+        api = f"https://api.fxtwitter.com/{user}/status/{status_id}"
+        d = json.loads(fetch(api, timeout=20))
+        if not isinstance(d, dict) or d.get("code") not in (None, 200):
+            return {}
+        tweet = d.get("tweet")
+        if not isinstance(tweet, dict) or not tweet:
+            return {}
+        raw_text = tweet.get("text")
+        content = raw_text[:500] if isinstance(raw_text, str) else None
+        author = tweet.get("author")
+        author_name = author.get("name") if isinstance(author, dict) else None
+        return {
+            "content": content,
+            "author_name": author_name,
+            "post_time": parse_fxtwitter_time(tweet.get("created_at")),
+        }
     except Exception:
         return {}
 

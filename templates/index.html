@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}拾光集{% endblock %}
+{% block tabbar %}{% if mode != 'manage' %}{{ super() }}{% endif %}{% endblock %}
 {% block content %}
 <div class="topbar">
   <div class="hrow">
@@ -7,91 +8,103 @@
       <img class="logo" src="/static/logo.png?v=5" alt="拾光集">
       <span class="brand-name">拾光集</span>
     </a>
-    <button type="button" class="sbtn" id="sOpen" onclick="openSearch()" {% if q %}style="display:none"{% endif %} aria-label="搜索">🔍</button>
+    <div class="hrow-actions">
+      <a class="sbtn imm-btn" href="/immersive" title="沉浸浏览" aria-label="沉浸浏览">{{ icon('expand') }}</a>
+      <a class="sbtn health-btn" href="/health" title="收藏健康检查" aria-label="收藏健康检查">{{ icon('health') }}</a>
+      <a class="sbtn random-btn" href="/random" title="随机看一条" aria-label="随机看一条">{{ icon('random') }}</a>
+      <button type="button" class="sbtn" id="sOpen" onclick="openSearch()" {% if q %}style="display:none"{% endif %} aria-label="搜索">{{ icon('search') }}</button>
+    </div>
   </div>
-  <form method="post" action="/add" class="search-row" style="margin-bottom:8px">
-    <input type="text" name="links" placeholder="粘贴抖音/小红书/微博/X/TikTok 链接或主页（自动批量入库）" {% if request.args.get('msg')=='added' %}style="border-color:#30d158"{% endif %}>
-    <button type="submit" style="padding:8px 16px;border:none;border-radius:20px;background:var(--accent);color:#fff;font-size:14px;white-space:nowrap;transition:transform .1s ease">入库</button>
+  <form method="post" action="/add" id="addForm" class="search-row" {% if q %}style="display:none"{% endif %}>
+    <input type="text" name="links" aria-label="入库链接" placeholder="粘贴作品链接或主页批量入库">
+    <button type="submit">入库</button>
   </form>
   {% if request.args.get('msg') == 'added' %}
-  <div style="color:#30d158;font-size:12px;margin:-4px 2px 8px">✅ 已加入队列，处理中请稍候到「📥 队列」查看</div>
+  <div role="status">已加入队列　<a href="/queue">查看队列</a></div>
   {% elif request.args.get('msg') == 'no_link' %}
-  <div style="color:#ff9f0a;font-size:12px;margin:-4px 2px 8px">没有识别到有效链接</div>
+  <div role="alert">没有识别到有效链接</div>
   {% endif %}
   <div class="search-bar" id="sBox" style="display:{% if q %}flex{% else %}none{% endif %}">
     <form class="search-row" method="get" style="flex:1;min-width:0">
       <input type="search" name="q" id="sInput" placeholder="搜索标题/作者/内容…" value="{{ q }}" style="-webkit-appearance:none;appearance:none">
-      <a class="scancel" href="/">取消</a>
+      {% for k in ('platform', 'author', 'media', 'sort', 'mode', 'fav') %}{% if state[k] %}<input type="hidden" name="{{ k }}" value="{{ state[k] }}">{% endif %}{% endfor %}
+      <a class="scancel" href="{{ url_cancel_search }}">取消</a>
     </form>
   </div>
   <div class="filter-row">
-    <span class="chip {% if not platform %}active{% endif %}" onclick="location.href='{{ url_no_plat }}'">全部</span>
+    <button type="button" class="chip {% if not platform %}active{% endif %}" data-href="{{ url_no_plat }}" onclick="location.href=this.dataset.href" aria-pressed="{{ 'false' if platform else 'true' }}">全部</button>
     {% for p in platforms %}
-    <span class="chip {% if platform==p %}active{% endif %}" onclick="location.href='/?platform={{ p|urlencode }}{% if q %}&q={{ q|urlencode }}{% endif %}{% if sort %}&sort={{ sort }}{% endif %}'">{{ '推特' if p == 'X' else p }}</span>
+    <button type="button" class="chip {% if platform==p %}active{% endif %}" data-href="{{ index_url(platform=p) }}" onclick="location.href=this.dataset.href" aria-pressed="{{ 'true' if platform==p else 'false' }}">{{ '推特' if p == 'X' else p }}</button>
     {% endfor %}
+    <a class="chip fav-chip{% if fav %} active{% endif %}" href="{{ url_fav_toggle }}">{{ icon('star') }} 特别收藏</a>
+  </div>
+</div>
+<div class="stat-bar">
+    <span>共 {{ total }} 条收藏{% if fav %} · 特别收藏{% endif %}{% if author %} · 作者 {{ author }}{% endif %}{% if total > per_page %}<span id="statPage"> · 第 {{ page }}/{{ total_pages }} 页</span>{% endif %}</span>
     <span class="seg">
       <a class="seg-btn {% if sort=='created' %}on{% endif %}" href="{{ url_created }}">最新采集</a>
       <a class="seg-btn {% if sort=='posted' %}on{% endif %}" href="{{ url_posted }}">最新发布</a>
     </span>
-  </div>
 </div>
 
-<div class="stat-bar">共 {{ total }} 条收藏{% if author %} · 作者: {{ author }}{% endif %}{% if total > per_page %} · 第 {{ page }}/{{ total_pages }} 页{% endif %}</div>
-
 {% if not items %}
-<div class="no-result"><span class="ic">🗂️</span>没有找到内容<span class="tip">{% if q %}换个关键词试试{% else %}在顶部粘贴链接，收藏第一条内容吧{% endif %}</span></div>
+<div class="no-result">没有找到内容<span class="tip">{% if q %}换个关键词试试{% elif fav %}可在详情页加入特别收藏{% elif platform or author %}试试其他筛选条件{% else %}粘贴链接，收藏第一条内容{% endif %}</span></div>
 {% endif %}
 
 {% if mode == 'manage' %}
 <form method="post" action="/delete-batch" id="batchForm" onsubmit="return confirm('确定删除选中的收藏？本地文件也会一并删除！')" style="width:100%;margin:0;padding:0">
 {% endif %}
-<div class="masonry" {% if mode == 'manage' %}style="padding-bottom:88px"{% endif %}>
+<div class="masonry" data-page="{{ page }}" data-total-pages="{{ total_pages }}" data-next-url="{{ url_next }}" data-total="{{ total }}" data-per-page="{{ per_page }}" {% if mode == 'manage' %}style="padding-bottom:88px"{% endif %}>
 {% for col in columns %}
 <div class="col">
 {% for it in col %}
+<div class="entry" data-idx="{{ it['idx'] }}">
 {% if mode == 'manage' %}
-<div style="position:relative;width:100%" data-idx="{{ it['idx'] }}">
-  <input type="checkbox" name="ids" value="{{ it['id'] }}" style="position:absolute;top:8px;right:8px;z-index:5;width:20px;height:20px;accent-color:var(--accent)">
+  <input type="checkbox" name="ids" value="{{ it['id'] }}" aria-label="选择 {{ it['title'] or it['id'] }}">
 {% endif %}
 <a class="card" href="/item/{{ it['id'] }}" {% if mode != 'manage' %}data-idx="{{ it['idx'] }}"{% endif %}>
   <div class="cover">
     {% if it['cover_path'] %}
-    <img src="{{ url_for('media', relpath=it['cover_path']) }}" {% if it['idx'] < 12 %}loading="eager" fetchpriority="high"{% else %}loading="lazy"{% endif %}>
+    <img src="{{ url_for('media', relpath=it['cover_path']) }}" alt="" decoding="async" {% if it['idx'] < 12 %}loading="eager" fetchpriority="high"{% else %}loading="lazy"{% endif %}>
     {% else %}
-    <div class="empty">{{ '🎬' if it['media_type'] == 'video' else '🖼️' }}</div>
+    <div class="empty">{{ icon('image') }}</div>
     {% endif %}
-    <span class="tag t-{{ it['platform'] }}">{{ '推特' if it['platform'] == 'X' else it['platform'] }}</span>
-    {% if it['media_type'] == 'video' %}<span class="play">▶</span>{% endif %}
+    {% if it['fav'] %}<span class="fav-badge" title="特别收藏" aria-label="特别收藏">{{ icon('star') }}</span>{% endif %}
+    {% if it['media_type'] == 'video' %}<span class="play" aria-label="视频">{{ icon('video') }}</span>{% endif %}
   </div>
   <div class="info">
-    <img class="av" src="/avatar/{{ it['id'] }}" onerror="this.classList.add('hide')">
+    <img class="av" alt="" src="/avatar/{{ it['id'] }}" decoding="async" loading="lazy" onerror="this.classList.add('hide')">
     <span class="who">{{ it['title'] or '无标题' }}</span>
-    <span class="when">{{ it['created_at'][:10] if it['created_at'] else '' }}</span>
+    <span class="when">{% if not platform %}{{ '推特' if it['platform'] == 'X' else it['platform'] }}{% if it['created_at'] %} · {% endif %}{% endif %}{{ it['created_at'][:10] if it['created_at'] else '' }}</span>
   </div>
 </a>
-{% if mode == 'manage' %}
-</div>
-{% endif %}
-{% endfor %}
+{% if mode != 'manage' %}<a class="imm-go" href="/immersive?start={{ it['id'] }}" data-imm="{{ it['id'] }}" title="沉浸浏览" aria-label="从此条开始沉浸浏览">{{ icon('expand') }}</a>{% endif %}
 </div>
 {% endfor %}
+</div>
+{% endfor %}
 {% if mode == 'manage' %}
 </div>
-<div class="mgbar" style="position:fixed;bottom:14px;left:50%;transform:translateX(-50%);z-index:95;display:flex;align-items:center;background:var(--bar-bg);backdrop-filter:blur(24px) saturate(180%);-webkit-backdrop-filter:blur(24px) saturate(180%);border:1px solid var(--bar-line);border-radius:26px;box-shadow:var(--shadow-lg);padding:5px;gap:2px">
-  <label style="font-size:13px;color:var(--sub);display:flex;align-items:center;gap:5px;padding:6px 10px;user-select:none"><input type="checkbox" id="selAll" style="width:16px;height:16px;accent-color:var(--accent)"> 全选</label>
-  <button type="submit" id="delBtn" style="background:var(--danger);color:#fff;border:none;padding:8px 18px;border-radius:18px;font-size:13px;cursor:pointer;transition:transform .1s ease;user-select:none">删除选中</button>
-  <a href="/" style="font-size:13px;color:var(--accent);text-decoration:none;padding:8px 14px;border-radius:18px;user-select:none">✕ 退出</a>
+<div class="mgbar">
+  <label><input type="checkbox" id="selAll"> 全选</label>
+  <output id="selectedCount">已选 0</output>
+  <button type="submit" id="delBtn" disabled>{{ icon('delete') }}删除</button>
+  <a href="{{ url_exit_manage }}">退出</a>
 </div>
 </form>
 {% else %}
 </div>
 {% endif %}
 
+{% if mode != 'manage' and items %}
+<div class="load-more" id="loadMore" aria-live="polite" style="display:none"></div>
+{% endif %}
+
 {% if total_pages > 1 %}
-<div class="pagination">
-  {% if page > 1 %}<a href="{{ url_prev }}">← 上一页</a>{% endif %}
+<div class="pagination" id="pagination">
+  {% if page > 1 %}<a href="{{ url_prev }}" data-role="prev">← 上一页</a>{% endif %}
   <span class="cur">{{ page }} / {{ total_pages }}</span>
-  {% if page < total_pages %}<a href="{{ url_next }}">下一页 →</a>{% endif %}
+  {% if page < total_pages %}<a href="{{ url_next }}" data-role="next">下一页 →</a>{% endif %}
 </div>
 {% endif %}
 {% endblock %}
@@ -99,25 +112,54 @@
 {% block scripts %}
 <script>
 (function(){
-  function relayout(){
+  function relayout(force){
     var wrap=document.querySelector('.masonry'); if(!wrap) return;
     var w=window.innerWidth;
-    var n = w>=1800 ? 6 : (w>=1400 ? 5 : (w>=1100 ? 4 : (w>=768 ? 3 : 2)));
-    if(wrap.dataset.cols===String(n)) return;
-    wrap.dataset.cols=n;
+    var n = (w>=640) ? 2 : 1;
+    var curCols=[].slice.call(wrap.querySelectorAll(':scope > .col'));
+    if(!force && wrap.dataset.cols===String(n) && curCols.length===n) return;
+    wrap.dataset.cols=String(n);
     var cards=[].slice.call(wrap.querySelectorAll(':scope > .col > [data-idx]'));
     if(!cards.length) return;
     cards.sort(function(a,b){return (+a.getAttribute('data-idx'))-(+b.getAttribute('data-idx'));});
+    if(curCols.length===n){
+      for(var k=0;k<cards.length;k++){
+        var targetCol=curCols[k%n];
+        var pos=Math.floor(k/n);
+        var existing=targetCol.children[pos];
+        if(existing!==cards[k]){
+          targetCol.insertBefore(cards[k], existing||null);
+        }
+      }
+      return;
+    }
     var cols=[]; for(var i=0;i<n;i++){var d=document.createElement('div');d.className='col';cols.push(d);}
     cards.forEach(function(c,k){cols[k%n].appendChild(c);});
     wrap.innerHTML=''; cols.forEach(function(c){wrap.appendChild(c);});
   }
+  window.__sgjRelayout=function(force){ relayout(force!==false); };
   var t;
-  window.addEventListener('resize',function(){clearTimeout(t);t=setTimeout(relayout,150);});
-  if(document.readyState!=='loading'){relayout();}
-  else{document.addEventListener('DOMContentLoaded',relayout);}
+  window.addEventListener('resize',function(){clearTimeout(t);t=setTimeout(function(){relayout(false);},150);});
+  if(document.readyState!=='loading'){relayout(false);}
+  else{document.addEventListener('DOMContentLoaded',function(){relayout(false);});}
 })();
+var addForm=document.getElementById('addForm');
+function clearDraft(){try{sessionStorage.removeItem('pendingLinks');}catch(_){}}
+try{addForm.elements.links.value=sessionStorage.getItem('pendingLinks')||addForm.elements.links.value;}catch(_){}
+if(!document.getElementById('sInput').defaultValue) clearDraft();
+addForm.addEventListener('submit',clearDraft);
+document.querySelector('#sBox form').addEventListener('submit',saveDraft);
+document.querySelectorAll('.filter-row,.seg').forEach(function(group){group.addEventListener('click',saveDraft,true);});
+function saveDraft(){try{sessionStorage.setItem('pendingLinks',addForm.elements.links.value);}catch(_){}}
+document.querySelector('.scancel').addEventListener('click',function(event){
+  if(document.getElementById('sInput').defaultValue){saveDraft();return;}
+  event.preventDefault();
+  document.getElementById('sBox').style.display='none';
+  document.getElementById('sOpen').style.display='';
+  addForm.style.display='';addForm.elements.links.focus();
+});
 function openSearch(){
+  addForm.style.display='none';
   var b=document.getElementById('sBox'); if(!b) return;
   b.style.display='flex';
   var o=document.getElementById('sOpen'); if(o) o.style.display='none';
@@ -141,22 +183,358 @@ function openSearch(){
 {% endif %}
 {% if mode == 'manage' %}
 document.getElementById('selAll').onchange=function(){var b=this.checked;document.querySelectorAll('input[name=ids]').forEach(function(c){c.checked=b});updDel()};
-function updDel(){var n=document.querySelectorAll('input[name=ids]:checked').length;var d=document.getElementById('delBtn');d.textContent=n?('删除选中('+n+')'):'删除选中'}
+function updDel(){
+  var n=document.querySelectorAll('input[name=ids]:checked').length;
+  var count=document.querySelectorAll('input[name=ids]').length;
+  var all=document.getElementById('selAll');
+  all.disabled=!count; all.checked=!!count&&n===count; all.indeterminate=n>0&&n<count;
+  document.getElementById('selectedCount').textContent='已选 '+n;
+  document.getElementById('delBtn').disabled=!n;
+}
+updDel(); window.addEventListener('pageshow',updDel);
 document.querySelectorAll('input[name=ids]').forEach(function(c){c.addEventListener('change',updDel)});
 {% endif %}
 
 /* 图片加载完成淡入 + 失败兜底 */
-document.querySelectorAll('.cover img').forEach(function(img){
-  if(img.complete&&img.naturalWidth>0){img.classList.add('loaded');return;}
-  img.addEventListener('load',function(){img.classList.add('loaded')});
-  img.addEventListener('error',function(){
-    img.style.display='none';
-    var p=img.parentElement;
-    if(!p.querySelector('.empty')){
-      var e=document.createElement('div');e.className='empty';e.textContent='🖼️';p.appendChild(e);
+function bindCoverImgs(root){
+  var scope=root||document;
+  var imgs=scope.querySelectorAll('.cover img');
+  for(var i=0;i<imgs.length;i++){
+    (function(img){
+      if(img.dataset.sgjBound) return;
+      img.dataset.sgjBound='1';
+      if(img.complete&&img.naturalWidth>0){img.classList.add('loaded');return;}
+      img.addEventListener('load',function(){img.classList.add('loaded');});
+      function showPlaceholder(){
+        img.style.display='none';
+        var p=img.parentElement;
+        if(p&&!p.querySelector('.empty')){
+          var e=document.createElement('div');e.className='empty';e.innerHTML={{ icon('image')|tojson }};p.appendChild(e);
+        }
+      }
+      img.addEventListener('error',showPlaceholder);
+      if(img.complete&&!img.naturalWidth) showPlaceholder();
+    })(imgs[i]);
+  }
+}
+bindCoverImgs(document);
+
+/* 无限加载（非 manage 模式）+ 返回保留浏览位置 */
+(function(){
+  var wrap=document.querySelector('.masonry');
+  var isManage={{ 'true' if mode == 'manage' else 'false' }};
+  var loadMore=document.getElementById('loadMore');
+  var pag=document.getElementById('pagination');
+  var statPage=document.getElementById('statPage');
+
+  function getScrollKey(){
+    return location.pathname+location.search;
+  }
+  function saveScrollPos(){
+    try{
+      sessionStorage.setItem(getScrollKey(),String(Math.round(window.scrollY||window.pageYOffset||0)));
+    }catch(_){}
+  }
+  function readSavedScroll(){
+    try{
+      var raw=sessionStorage.getItem(getScrollKey());
+      if(raw===null) return null;
+      var y=parseInt(raw,10);
+      return isNaN(y)?null:y;
+    }catch(_){return null;}
+  }
+  function clearSavedScroll(){
+    try{sessionStorage.removeItem(getScrollKey());}catch(_){}
+  }
+  function isBackForwardNav(){
+    try{
+      if(window.performance&&performance.getEntriesByType){
+        var navs=performance.getEntriesByType('navigation');
+        if(navs&&navs.length&&navs[0].type==='back_forward') return true;
+      }
+      if(window.performance&&performance.navigation&&performance.navigation.type===2) return true;
+    }catch(_){}
+    return false;
+  }
+  function isReturnFromDetail(){
+    if(document.referrer&&document.referrer.indexOf('/item/')!==-1) return true;
+    if(isBackForwardNav()) return true;
+    if(readSavedScroll()!==null) return true;
+    return false;
+  }
+
+  /* 点开卡片前记录当前 scrollY（事件委托，兼容追加卡片） */
+  if(wrap){
+    wrap.addEventListener('click',function(e){
+      if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0) return;
+      var go=e.target&&e.target.closest?e.target.closest('.imm-go'):null;
+      if(go&&wrap.contains(go)){
+        e.preventDefault(); e.stopPropagation();
+        saveScrollPos();
+        var iid=go.getAttribute('data-imm')||'';
+        location.href='/immersive'+(iid?('?start='+encodeURIComponent(iid)):'');
+        return;
+      }
+      var card=e.target&&e.target.closest?e.target.closest('a.card'):null;
+      if(card&&wrap.contains(card)){
+        saveScrollPos();
+      }
+    });
+  }
+
+  var curPage=wrap?parseInt(wrap.getAttribute('data-page')||'1',10):1;
+  var totalPages=wrap?parseInt(wrap.getAttribute('data-total-pages')||'1',10):1;
+  var nextUrl=(!isManage&&wrap)?(wrap.getAttribute('data-next-url')||''):'';
+  var loading=false;
+  var loadFailed=false;
+  var isRestoring=false;
+  var seenHrefs={};
+  if(wrap){
+    var initCards=wrap.querySelectorAll(':scope > .col > .entry > a.card');
+    for(var i=0;i<initCards.length;i++){
+      var h=initCards[i].getAttribute('href');
+      if(h) seenHrefs[h]=1;
+    }
+  }
+
+  function setFooter(state){
+    if(!loadMore||isManage) return;
+    loadMore.style.display='flex';
+    if(state==='loading'){
+      loadMore.innerHTML='<span class="lm-loading"><span class="lm-spin" aria-hidden="true"></span>加载中…</span>';
+    }else if(state==='done'){
+      loadMore.innerHTML='<span class="lm-done">没有更多了</span>';
+    }else if(state==='error'){
+      loadMore.innerHTML='<span class="lm-err">加载失败</span><button type="button" class="lm-retry" id="loadRetry">重试</button>';
+      var retryBtn=document.getElementById('loadRetry');
+      if(retryBtn){
+        retryBtn.addEventListener('click',function(){
+          loadFailed=false;
+          loadNextPage();
+        });
+      }
+    }else{
+      loadMore.innerHTML='';
+    }
+  }
+
+  function updateStatPage(){
+    if(statPage&&totalPages>1){
+      statPage.textContent=' · 第 '+curPage+'/'+totalPages+' 页';
+    }
+  }
+
+  function loadNextPage(){
+    if(isManage||loading||!nextUrl||!wrap) return Promise.resolve(false);
+    loading=true;
+    loadFailed=false;
+    var fetchUrl=nextUrl;
+    setFooter('loading');
+    return fetch(fetchUrl,{credentials:'same-origin',cache:'no-store'})
+      .then(function(resp){
+        if(!resp.ok) throw new Error('HTTP '+resp.status);
+        return resp.text();
+      })
+      .then(function(html){
+        var doc=new DOMParser().parseFromString(html,'text/html');
+        var nextWrap=doc.querySelector('.masonry');
+        var rawCards=[].slice.call(doc.querySelectorAll('.masonry > .col > .entry > a.card'));
+        rawCards.sort(function(a,b){
+          return (+(a.getAttribute('data-idx')||0))-(+(b.getAttribute('data-idx')||0));
+        });
+
+        var newCards=[];
+        for(var i=0;i<rawCards.length;i++){
+          var href=rawCards[i].getAttribute('href');
+          if(href&&seenHrefs[href]) continue;
+          if(href) seenHrefs[href]=1;
+          newCards.push(document.importNode(rawCards[i].parentElement,true));
+        }
+
+        if(newCards.length){
+          var cols=[].slice.call(wrap.querySelectorAll(':scope > .col'));
+          if(!cols.length){
+            var c0=document.createElement('div');
+            c0.className='col';
+            wrap.appendChild(c0);
+            cols=[c0];
+          }
+          var existingCount=wrap.querySelectorAll(':scope > .col > [data-idx]').length;
+          for(var j=0;j<newCards.length;j++){
+            cols[(existingCount+j)%cols.length].appendChild(newCards[j]);
+            bindCoverImgs(newCards[j]);
+          }
+          if(typeof window.__sgjRelayout==='function'){
+            window.__sgjRelayout(true);
+          }
+        }
+
+        var parsedNext='';
+        if(nextWrap){
+          parsedNext=nextWrap.getAttribute('data-next-url')||'';
+          var pNum=parseInt(nextWrap.getAttribute('data-page')||'0',10);
+          var tpNum=parseInt(nextWrap.getAttribute('data-total-pages')||'0',10);
+          if(pNum>0) curPage=pNum; else curPage+=1;
+          if(tpNum>0) totalPages=tpNum;
+        }else{
+          var nextLink=doc.querySelector('.pagination a[data-role="next"]');
+          parsedNext=nextLink?(nextLink.getAttribute('href')||''):'';
+          curPage+=1;
+        }
+
+        if(!rawCards.length||parsedNext===fetchUrl){
+          parsedNext='';
+        }
+        nextUrl=parsedNext;
+        wrap.setAttribute('data-page',String(curPage));
+        wrap.setAttribute('data-total-pages',String(totalPages));
+        wrap.setAttribute('data-next-url',nextUrl);
+        updateStatPage();
+
+        loading=false;
+        if(nextUrl){
+          setFooter('idle');
+          if(!isRestoring){
+            setTimeout(checkNeedMore,80);
+          }
+        }else{
+          setFooter('done');
+        }
+        return newCards.length>0;
+      })
+      .catch(function(){
+        loading=false;
+        loadFailed=true;
+        setFooter('error');
+        return false;
+      });
+  }
+
+  function isNearBottom(){
+    if(!loadMore) return false;
+    var rect=loadMore.getBoundingClientRect();
+    return rect.top<=window.innerHeight+420;
+  }
+
+  function checkNeedMore(){
+    if(isManage||isRestoring||loading||loadFailed||!nextUrl) return;
+    if(isNearBottom()){
+      loadNextPage();
+    }
+  }
+
+  if(!isManage){
+    if(pag){
+      pag.style.display='none';
+      pag.setAttribute('aria-hidden','true');
+    }
+    if(loadMore){
+      if(nextUrl){
+        setFooter('idle');
+        if('IntersectionObserver' in window){
+          var io=new IntersectionObserver(function(entries){
+            if(entries[0]&&entries[0].isIntersecting){
+              checkNeedMore();
+            }
+          },{rootMargin:'420px 0px'});
+          io.observe(loadMore);
+        }
+        var scrollTick=false;
+        window.addEventListener('scroll',function(){
+          if(scrollTick) return;
+          scrollTick=true;
+          requestAnimationFrame(function(){
+            scrollTick=false;
+            checkNeedMore();
+          });
+        },{passive:true});
+      }else{
+        setFooter('done');
+      }
+    }
+  }
+
+  function nextFrame(){
+    return new Promise(function(resolve){
+      requestAnimationFrame(function(){ resolve(); });
+    });
+  }
+
+  function restoreScroll(){
+    var targetY=readSavedScroll();
+    if(targetY===null) return;
+    if(targetY<=0){
+      clearSavedScroll();
+      return;
+    }
+    if(isRestoring) return;
+    isRestoring=true;
+    try{
+      if('scrollRestoration' in history) history.scrollRestoration='manual';
+    }catch(_){}
+
+    if(typeof window.__sgjRelayout==='function'){
+      window.__sgjRelayout(false);
+    }
+
+    var steps=0;
+    var maxSteps=50;
+
+    function ensureHeightAndScroll(){
+      return nextFrame().then(function(){
+        var maxScroll=Math.max(0,document.documentElement.scrollHeight-window.innerHeight);
+        if(!isManage&&maxScroll<targetY&&nextUrl&&!loadFailed&&steps<maxSteps){
+          steps+=1;
+          return loadNextPage().then(function(ok){
+            if(!ok&&loadFailed) return;
+            return ensureHeightAndScroll();
+          });
+        }
+      });
+    }
+
+    ensureHeightAndScroll().then(function(){
+      var finalMax=Math.max(0,document.documentElement.scrollHeight-window.innerHeight);
+      window.scrollTo(0,Math.min(targetY,finalMax));
+      return nextFrame().then(function(){
+        var retryMax=Math.max(0,document.documentElement.scrollHeight-window.innerHeight);
+        if(Math.abs((window.scrollY||0)-Math.min(targetY,retryMax))>4){
+          window.scrollTo(0,Math.min(targetY,retryMax));
+        }
+        clearSavedScroll();
+        isRestoring=false;
+        checkNeedMore();
+      });
+    }).catch(function(){
+      clearSavedScroll();
+      isRestoring=false;
+    });
+  }
+
+  function initRestore(){
+    if(isReturnFromDetail()){
+      restoreScroll();
+    }else{
+      clearSavedScroll();
+      checkNeedMore();
+    }
+  }
+
+  window.addEventListener('pageshow',function(e){
+    if(e.persisted){
+      restoreScroll();
     }
   });
-});
+  window.addEventListener('popstate',function(){
+    restoreScroll();
+  });
+
+  if(document.readyState!=='loading'){
+    initRestore();
+  }else{
+    document.addEventListener('DOMContentLoaded',initRestore);
+  }
+})();
 
 /* 返回顶部按钮 */
 (function(){

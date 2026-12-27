@@ -31,9 +31,21 @@ from config import (
     WORKER_PYTHON, XHS_PYTHON, XHS_DIR, XHS_COOKIE_FILE,
     LITE_PARSER_URL, PROXY_URL, UA_MOBILE, UA_DESKTOP, BARK_URL,
 )
-from queue_manager import load_queue, save_queue
+from queue_manager import (
+    load_queue,
+    save_queue,
+    get_subtask_pace,
+    get_item_pace,
+    resolve_drain_gap,
+)
 from utils import (clean_title, sanitize_filename, gen_thumb_ffmpeg, pick_stream,
                   parse_xhs_meta, trash_duplicate)
+import io
+import struct
+import zlib
+from gallery_check import check_gallery_completeness, STATUS_COMPLETE
+
+_IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.webp', '.gif')
 from logger import log
 
 MEDIA = MEDIA_ROOT
@@ -52,6 +64,9 @@ WARN = []
 
 class XhsFatal(RuntimeError):
     """小红书确定性失败（身份/内容/参数问题），不自动重试"""
+
+class NoMediaSkip(RuntimeError):
+    """纯文字/无媒体帖子：直接当正常跳过，不算失败"""
 
 class XhsRiskBlocked(RuntimeError):
     """小红书命中验证墙/风控，需要冷却"""
@@ -351,28 +366,28 @@ def _unesc(u):
     return (u or "").replace("\\u002F", "/").replace("\\/", "/")
 
 
-def xhs_note_state(html, nid=""):
+def xhs_note_state(html, nid=''):
     """解析 window.__INITIAL_STATE__ → noteDetailMap 里的 note dict；失败返回 {}。
     比正则挖字段可靠：能一次拿到 video.media.stream(多编码) + imageList(含 livePhoto)。"""
-    m = re.search(r"window\.__INITIAL_STATE__\s*=\s*", html or "")
+    m = re.search('window\\.__INITIAL_STATE__\\s*=\\s*', html or '')
     if not m:
         return {}
     start = m.end()
-    depth, end, quoted, escaped = 0, None, False, False
+    depth, end, quoted, escaped = (0, None, False, False)
     for i in range(start, len(html)):
         c = html[i]
         if quoted:
             if escaped:
                 escaped = False
-            elif c == "\\":
+            elif c == '\\':
                 escaped = True
             elif c == '"':
                 quoted = False
         elif c == '"':
             quoted = True
-        elif c == "{":
+        elif c == '{':
             depth += 1
-        elif c == "}":
+        elif c == '}':
             depth -= 1
             if depth == 0:
                 end = i + 1
@@ -380,43 +395,44 @@ def xhs_note_state(html, nid=""):
     if not end:
         return {}
     try:
-        raw = re.sub(r"new\s+(?:Map|Set)\s*\(\s*\[\s*\]\s*\)", "null", html[start:end]).replace("undefined", "null")
+        raw = re.sub('new\\s+(?:Map|Set)\\s*\\(\\s*\\[\\s*\\]\\s*\\)', 'null', html[start:end]).replace('undefined', 'null')
         st = json.loads(raw)
     except Exception:
         return {}
     return _xhs_pick_target(st, nid) if nid else _xhs_pick_note(st)
 
 
+
 def _xhs_pick_target(st, nid):
     """Only return a note explicitly bound to the requested ID."""
-    if not re.fullmatch(r"[0-9a-fA-F]{24}", nid or "") or not isinstance(st, dict):
+    if not re.fullmatch('[0-9a-fA-F]{24}', nid or '') or not isinstance(st, dict):
         return {}
     target = nid.lower()
     matches = []
+
     def valid(note, key=None):
         if not isinstance(note, dict):
             return False
-        ids = [str(note[k]).lower() for k in ("noteId", "note_id", "id") if note.get(k)]
-        return (key is not None or bool(ids)) and all(i == target for i in ids)
-    # A keyed detail map is an explicit binding; conflicting embedded IDs reject it.
-    root = st.get("note")
-    detail = root.get("noteDetailMap") if isinstance(root, dict) else None
+        ids = [str(note[k]).lower() for k in ('noteId', 'note_id', 'id') if note.get(k)]
+        return (key is not None or bool(ids)) and all((i == target for i in ids))
+    root = st.get('note')
+    detail = root.get('noteDetailMap') if isinstance(root, dict) else None
     if isinstance(detail, dict):
         for key, value in detail.items():
             if str(key).lower() == target and isinstance(value, dict):
-                note = value.get("note")
+                note = value.get('note')
                 if valid(note, key):
                     matches.append(note)
-    nd = st.get("noteData")
+    nd = st.get('noteData')
     if isinstance(nd, dict):
-        data = nd.get("data")
-        for note in (data.get("noteData") if isinstance(data, dict) else None, nd.get("note")):
+        data = nd.get('data')
+        for note in (data.get('noteData') if isinstance(data, dict) else None, nd.get('note')):
             if valid(note):
                 matches.append(note)
-    # Conflicting duplicates cannot be resolved safely.
-    if not matches or any(n != matches[0] for n in matches[1:]):
+    if not matches or any((n != matches[0] for n in matches[1:])):
         return {}
     return matches[0]
+
 
 
 def _xhs_pick_note(st):
@@ -426,24 +442,24 @@ def _xhs_pick_note(st):
     3) 兜底：任意层级的 noteDetailMap"""
     if not isinstance(st, dict):
         return {}
-    ndm = ((st.get("note") or {}).get("noteDetailMap") or {})
+    ndm = (st.get('note') or {}).get('noteDetailMap') or {}
     if isinstance(ndm, dict):
         for v in ndm.values():
-            n = (v or {}).get("note") or {}
-            if n and n.get("imageList"):
+            n = (v or {}).get('note') or {}
+            if n and n.get('imageList'):
                 return n
-    nd = st.get("noteData") or {}
-    for cand in ((nd.get("data") or {}).get("noteData"), nd.get("note")):
-        if isinstance(cand, dict) and (cand.get("imageList") or cand.get("video")):
+    nd = st.get('noteData') or {}
+    for cand in ((nd.get('data') or {}).get('noteData'), nd.get('note')):
+        if isinstance(cand, dict) and (cand.get('imageList') or cand.get('video')):
             return cand
-    # 深搜兜底
+
     def _walk(o, depth=0):
         if depth > 6:
             return None
         if isinstance(o, dict):
-            if "noteDetailMap" in o and isinstance(o["noteDetailMap"], dict):
-                for v in o["noteDetailMap"].values():
-                    n = (v or {}).get("note") or {}
+            if 'noteDetailMap' in o and isinstance(o['noteDetailMap'], dict):
+                for v in o['noteDetailMap'].values():
+                    n = (v or {}).get('note') or {}
                     if n:
                         return n
             for v in o.values():
@@ -457,6 +473,7 @@ def _xhs_pick_note(st):
                     return r
         return None
     return _walk(st) or {}
+
 
 
 def xhs_page_via_browser(nid, tok):
@@ -789,52 +806,592 @@ def xhs_download_video(html, nid, title, author, real_url=""):
         raise
 
 
-def xhs_api_download(nid, real_url, title, d, video=False):
+def _import_pil_image():
+    try:
+        from PIL import Image
+        return Image
+    except Exception:
+        return None
+
+def _sniff_image_format(raw):
+    if raw.startswith(b'\x89PNG\r\n\x1a\n'):
+        return ('PNG', '.png')
+    if raw.startswith(b'\xff\xd8\xff'):
+        return ('JPEG', '.jpg')
+    if raw.startswith((b'GIF87a', b'GIF89a')):
+        return ('GIF', '.gif')
+    if len(raw) >= 12 and raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
+        return ('WEBP', '.webp')
+    return (None, None)
+
+def _verify_png(raw):
+    if len(raw) < 33 or not raw.startswith(b'\x89PNG\r\n\x1a\n'):
+        return False
+    pos = 8
+    seen_ihdr = False
+    seen_iend = False
+    idat_parts = []
+    while pos + 12 <= len(raw):
+        length = struct.unpack('>I', raw[pos:pos + 4])[0]
+        ctype = raw[pos + 4:pos + 8]
+        data_start = pos + 8
+        data_end = data_start + length
+        crc_end = data_end + 4
+        if crc_end > len(raw):
+            return False
+        chunk_data = raw[data_start:data_end]
+        expected_crc = struct.unpack('>I', raw[data_end:crc_end])[0]
+        if (zlib.crc32(ctype + chunk_data) & 0xffffffff) != expected_crc:
+            return False
+        if not seen_ihdr:
+            if ctype != b'IHDR' or length != 13:
+                return False
+            width, height = struct.unpack('>II', chunk_data[:8])
+            if width <= 0 or height <= 0:
+                return False
+            seen_ihdr = True
+        elif ctype == b'IDAT':
+            idat_parts.append(chunk_data)
+        elif ctype == b'IEND':
+            if length != 0:
+                return False
+            seen_iend = True
+            pos = crc_end
+            break
+        pos = crc_end
+    if not (seen_ihdr and seen_iend and idat_parts):
+        return False
+    try:
+        decompressed = zlib.decompress(b''.join(idat_parts))
+    except Exception:
+        return False
+    return len(decompressed) > 0
+
+def _verify_jpeg(raw):
+    if len(raw) < 20 or not raw.startswith(b'\xff\xd8\xff'):
+        return False
+    pos = 2
+    n = len(raw)
+    seen_sof = False
+    seen_sos = False
+    while pos < n:
+        if raw[pos] != 0xff:
+            return False
+        while pos < n and raw[pos] == 0xff:
+            pos += 1
+        if pos >= n:
+            return False
+        marker = raw[pos]
+        pos += 1
+        if marker == 0xd9:
+            return seen_sof and seen_sos
+        if marker == 0xd8 or (0xd0 <= marker <= 0xd7) or marker == 0x01:
+            continue
+        if pos + 2 > n:
+            return False
+        seg_len = struct.unpack('>H', raw[pos:pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > n:
+            return False
+        if marker in (0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf):
+            if seg_len < 7:
+                return False
+            height, width = struct.unpack('>HH', raw[pos + 3:pos + 7])
+            if width <= 0 or height <= 0:
+                return False
+            seen_sof = True
+        pos += seg_len
+        if marker == 0xda:
+            seen_sos = True
+            while pos < n:
+                if raw[pos] != 0xff:
+                    pos += 1
+                    continue
+                if pos + 1 >= n:
+                    return False
+                nxt = raw[pos + 1]
+                if nxt == 0x00 or (0xd0 <= nxt <= 0xd7):
+                    pos += 2
+                    continue
+                if nxt == 0xff:
+                    pos += 1
+                    continue
+                break
+    return False
+
+def _verify_gif(raw):
+    if len(raw) < 14 or not raw.startswith((b'GIF87a', b'GIF89a')):
+        return False
+    width, height = struct.unpack('<HH', raw[6:10])
+    if width <= 0 or height <= 0:
+        return False
+    return raw.endswith(b'\x3b') and (b'\x2c' in raw[13:])
+
+def _verify_webp(raw):
+    if len(raw) < 20 or raw[:4] != b'RIFF' or raw[8:12] != b'WEBP':
+        return False
+    riff_size = struct.unpack('<I', raw[4:8])[0]
+    if riff_size < 12 or 8 + riff_size > len(raw):
+        return False
+    fourcc = raw[12:16]
+    if fourcc not in (b'VP8 ', b'VP8L', b'VP8X'):
+        return False
+    chunk_size = struct.unpack('<I', raw[16:20])[0]
+    if chunk_size <= 0 or 20 + chunk_size > 8 + riff_size:
+        return False
+    if fourcc == b'VP8X':
+        if chunk_size < 10 or len(raw) < 30:
+            return False
+        w = 1 + int.from_bytes(raw[24:27], 'little')
+        h = 1 + int.from_bytes(raw[27:30], 'little')
+        return w > 0 and h > 0
+    if fourcc == b'VP8L':
+        if chunk_size < 5 or len(raw) < 25 or raw[20] != 0x2f:
+            return False
+        bits = struct.unpack('<I', raw[21:25])[0]
+        w = (bits & 0x3fff) + 1
+        h = ((bits >> 14) & 0x3fff) + 1
+        return w > 0 and h > 0
+    if chunk_size < 10 or len(raw) < 30 or raw[23:26] != b'\x9d\x01\x2a':
+        return False
+    w = struct.unpack('<H', raw[26:28])[0] & 0x3fff
+    h = struct.unpack('<H', raw[28:30])[0] & 0x3fff
+    return w > 0 and h > 0
+
+def _validate_image_bytes(data):
+    """校验非空、真实图片类型且可解码；合法返回真实扩展名（如 '.png'），否则返回 None。"""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 12:
+        return None
+    raw = bytes(data)
+    fmt, ext = _sniff_image_format(raw)
+    if not fmt:
+        return None
+    pil_image = _import_pil_image()
+    if pil_image is not None:
+        try:
+            with pil_image.open(io.BytesIO(raw)) as img:
+                if img.format != fmt:
+                    return None
+                w, h = img.size
+                if w <= 0 or h <= 0:
+                    return None
+                img.load()
+        except Exception:
+            return None
+        if fmt == 'PNG' and not _verify_png(raw):
+            return None
+        if fmt == 'JPEG' and not _verify_jpeg(raw):
+            return None
+        return ext
+    verifier = {
+        'PNG': _verify_png,
+        'JPEG': _verify_jpeg,
+        'GIF': _verify_gif,
+        'WEBP': _verify_webp,
+    }.get(fmt)
+    return ext if (verifier and verifier(raw)) else None
+
+def _is_valid_live_video_bytes(data):
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 12:
+        return False
+    return bytes(data[4:8]) == b'ftyp'
+
+def _norm_xhs_url(url):
+    if not isinstance(url, str):
+        return ''
+    unesc = globals().get('_unesc')
+    s = unesc(url) if callable(unesc) else url.replace('\\u002F', '/').replace('\\u002f', '/').replace('\\/', '/')
+    s = (s or '').strip()
+    if not s or any(ch.isspace() for ch in s):
+        return ''
+    if s.startswith('//'):
+        s = 'https:' + s
+    low = s.lower()
+    if not (low.startswith('https://') or low.startswith('http://')):
+        return ''
+    rest = s.split('://', 1)[1]
+    host = rest.split('/', 1)[0].split('?', 1)[0].split('#', 1)[0]
+    return s if host else ''
+
+def _xhs_entry_sources(im):
+    """从单条已校验 imageList dict 提取 (fileId, orig, primary_url, candidate_urls, live_url)。"""
+    raw_fid = im.get('fileId')
+    fid = ''
+    if isinstance(raw_fid, str):
+        cand_fid = raw_fid.strip()
+        if (
+            cand_fid
+            and not any(ch.isspace() for ch in cand_fid)
+            and not cand_fid.startswith('/')
+            and '?' not in cand_fid
+            and '#' not in cand_fid
+            and '..' not in cand_fid
+        ):
+            fid = cand_fid
+    orig = f'https://ci.xiaohongshu.com/{fid}?imageView2/format/png' if fid else ''
+
+    primary_url = ''
+    for key in ('urlDefault', 'urlPre', 'url'):
+        cand = _norm_xhs_url(im.get(key))
+        if cand:
+            primary_url = cand
+            break
+    info_list = im.get('infoList') if isinstance(im.get('infoList'), list) else []
+    if not primary_url:
+        for info in info_list:
+            if isinstance(info, dict) and info.get('imageScene') == 'WB_DFT':
+                cand = _norm_xhs_url(info.get('url'))
+                if cand:
+                    primary_url = cand
+                    break
+    if not primary_url:
+        for info in info_list:
+            if isinstance(info, dict):
+                cand = _norm_xhs_url(info.get('url'))
+                if cand:
+                    primary_url = cand
+                    break
+
+    ordered = []
+    seen = set()
+    def _add(u):
+        if u and u not in seen:
+            seen.add(u)
+            ordered.append(u)
+
+    _add(orig)
+    _add(primary_url)
+    for key in ('urlDefault', 'urlPre', 'url'):
+        _add(_norm_xhs_url(im.get(key)))
+    for info in info_list:
+        if isinstance(info, dict) and info.get('imageScene') == 'WB_DFT':
+            _add(_norm_xhs_url(info.get('url')))
+    for info in info_list:
+        if isinstance(info, dict):
+            _add(_norm_xhs_url(info.get('url')))
+
+    live = ''
+    stream = im.get('stream')
+    if isinstance(stream, dict):
+        for arr in stream.values():
+            if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+                live = _norm_xhs_url(arr[0].get('masterUrl') or arr[0].get('url') or '')
+                if live:
+                    break
+    lp = im.get('livePhoto')
+    if isinstance(lp, str):
+        lp_url = _norm_xhs_url(lp)
+        if lp_url:
+            live = lp_url
+    return (fid, orig, primary_url, ordered, live)
+
+def _check_no_collision(d, planned_names, title, image_indices):
+    """写盘前检查目标目录中是否存在同名或同序号已有文件；遇冲突直接抛 FileExistsError。"""
+    if not os.path.isdir(d):
+        return
+    for name in planned_names:
+        dst = os.path.join(d, name)
+        if os.path.exists(dst):
+            raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
+    for idx in image_indices:
+        for ext in _IMAGE_EXTS:
+            cand = os.path.join(d, f'{title}_{idx}{ext}')
+            if os.path.exists(cand):
+                raise FileExistsError(f'同序号图片文件已存在，拒绝覆盖: {cand}')
+
+def _write_exclusive(dst, raw):
+    with open(dst, 'xb') as f:
+        f.write(raw)
+
+def _commit_staged_gallery(stage_dir, d, title, image_list):
+    """校验暂存目录图片与 imageList 1..N 严格一致且均可解码后，在父目录独占隐藏临时目录写入并通过 Linux libc.renameat2(RENAME_NOREPLACE) 原子发布。"""
+    import ctypes
+    import errno
+
+    target_d = os.path.normpath(d)
+    if os.path.lexists(target_d):
+        raise FileExistsError(f'目标目录或文件已存在，拒绝覆盖: {target_d}')
+    img_pat = re.compile('^' + re.escape(title) + r'_([1-9]\d*)(\.[A-Za-z0-9]+)$', re.I)
+    live_pat = re.compile('^' + re.escape(title) + r'_(?:live)?([1-9]\d*)\.mp4$', re.I)
+    verified_indices = []
+    staged_files = []
+    for name in sorted(os.listdir(stage_dir)):
+        src = os.path.join(stage_dir, name)
+        if not os.path.isfile(src):
+            continue
+        if live_pat.fullmatch(name):
+            with open(src, 'rb') as f:
+                lraw = f.read()
+            if _is_valid_live_video_bytes(lraw):
+                staged_files.append((name, lraw))
+            continue
+        m = img_pat.fullmatch(name)
+        if not m:
+            continue
+        if m.group(2).lower() not in _IMAGE_EXTS:
+            continue
+        with open(src, 'rb') as f:
+            raw = f.read()
+        real_ext = _validate_image_bytes(raw)
+        if real_ext is None:
+            raise RuntimeError(f'暂存图片校验失败（非有效可解码图片）: {name}')
+        idx = int(m.group(1))
+        verified_indices.append(idx)
+        staged_files.append((f'{title}_{idx}{real_ext}', raw))
+    check = check_gallery_completeness(image_list, verified_indices)
+    if not check.is_complete:
+        raise RuntimeError(f'图集完整性校验失败：{check.reason}')
+
+    if sys.platform != 'linux':
+        raise OSError(errno.ENOSYS, '当前系统不支持 Linux renameat2(RENAME_NOREPLACE) 原子发布', target_d)
+    renameat2 = None
+    for lib_name in (None, 'libc.so.6'):
+        try:
+            libc = ctypes.CDLL(lib_name, use_errno=True)
+        except OSError:
+            continue
+        fn = getattr(libc, 'renameat2', None)
+        if fn is not None:
+            fn.argtypes = [
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ]
+            fn.restype = ctypes.c_int
+            renameat2 = fn
+            break
+    if renameat2 is None:
+        import ctypes.util
+        libc_name = ctypes.util.find_library('c')
+        if libc_name:
+            try:
+                libc = ctypes.CDLL(libc_name, use_errno=True)
+                fn = getattr(libc, 'renameat2', None)
+                if fn is not None:
+                    fn.argtypes = [
+                        ctypes.c_int,
+                        ctypes.c_char_p,
+                        ctypes.c_int,
+                        ctypes.c_char_p,
+                        ctypes.c_uint,
+                    ]
+                    fn.restype = ctypes.c_int
+                    renameat2 = fn
+            except OSError:
+                pass
+    if renameat2 is None:
+        raise OSError(errno.ENOSYS, '当前 libc 不支持 renameat2(RENAME_NOREPLACE) 原子发布', target_d)
+
+    abs_target = os.path.abspath(target_d)
+    parent = os.path.dirname(abs_target)
+    target_name = os.path.basename(abs_target)
+    if not target_name:
+        raise ValueError(f'无效目标目录路径: {target_d}')
+    os.makedirs(parent, exist_ok=True)
+    publish_tmp = tempfile.mkdtemp(prefix='.xhs_commit_', dir=parent)
+    published = False
+    try:
+        for name, raw in staged_files:
+            _write_exclusive(os.path.join(publish_tmp, name), raw)
+        dirfd = os.open(parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            ctypes.set_errno(0)
+            ret = renameat2(
+                dirfd,
+                os.fsencode(os.path.basename(publish_tmp)),
+                dirfd,
+                os.fsencode(target_name),
+                1,
+            )
+            err = ctypes.get_errno() if ret != 0 else 0
+        finally:
+            os.close(dirfd)
+        if ret != 0:
+            if err == errno.EEXIST:
+                raise FileExistsError(err, os.strerror(err), target_d)
+            if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+                raise OSError(err, f'系统或文件系统不支持 renameat2(RENAME_NOREPLACE): {os.strerror(err)}', target_d)
+            raise OSError(err or errno.EIO, os.strerror(err) if err else 'renameat2 failed', target_d)
+        published = True
+    finally:
+        if not published:
+            shutil.rmtree(publish_tmp, ignore_errors=True)
+
+def _xhs_live_url_matches(actual, expected):
+    """实况视频 URL 核对：完全相同，或同路径仅 xhscdn 子域不同（CDN 别名）视为同一资源。"""
+    if not actual or not expected:
+        return False
+    if actual == expected:
+        return True
+    from urllib.parse import urlsplit
+    a, e = urlsplit(actual), urlsplit(expected)
+    hosts = (a.hostname or '').lower(), (e.hostname or '').lower()
+    return bool(a.path) and a.path == e.path and all(h.endswith('.xhscdn.com') for h in hosts)
+
+
+def xhs_api_download(nid, real_url, title, d, video=False, *, image_list=None):
     """走小红书签名接口（xhs_api.py）：图文原图 + 实况 Live 视频一起下。
-    成功返回 True。文件命名成 <title>_N.ext / <title>_N.mp4，详情页靠同名自动配对成 Live。
+    图文模式仅在返回明确绑定目标 nid、提供逐张来源映射清单且经 imageList 完整校验（1..N、非空、可解码）
+    后才返回 True；实况文件不计入图片，遇已有同名文件直接抛 FileExistsError 而不覆盖。
     video=True 时把主视频存成 <title>.mp4（视频笔记用）。"""
     global SRC_TAG
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xhs_api.py")
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'xhs_api.py')
     if not (XHS_VENV and os.path.isfile(XHS_VENV) and os.path.isfile(script)):
         return False
-    tok = re.search(r"xsec_token=([A-Za-z0-9_\-]+=*)", real_url or "")
-    url = f"https://www.xiaohongshu.com/discovery/item/{nid}"
-    if tok:
-        url += f"?xsec_source=app_share&xsec_token={tok.group(1)}"
-    tmp = tempfile.mkdtemp(prefix="xhs_api_")
-    try:
-        env = dict(os.environ, XHS_DIR=XHS_DIR or "", XHS_COOKIE_FILE=XHS_COOKIE_FILE or "")
-        r = subprocess.run([XHS_VENV, script, url, tmp], capture_output=True, text=True,
-                           timeout=420, env=env)
-        out = (r.stdout or "").strip().splitlines()
-        data = json.loads(out[-1]) if out and out[-1].startswith("{") else {}
-        if not data.get("ok"):
+    if not video:
+        if not re.fullmatch('[0-9a-fA-F]{24}', nid or ''):
             return False
-        got = 0
-        for name in data.get("files", []) + data.get("live", []):
+        src_check = check_gallery_completeness(image_list, [])
+        if src_check.expected_count is None:
+            log.warning(f'签名接口拒绝执行：目标 imageList 不可验证（{src_check.reason}）')
+            return False
+    tok = re.search('xsec_token=([A-Za-z0-9_\\-]+=*)', real_url or '')
+    url = f'https://www.xiaohongshu.com/discovery/item/{nid}'
+    if tok:
+        url += f'?xsec_source=app_share&xsec_token={tok.group(1)}'
+    tmp = tempfile.mkdtemp(prefix='xhs_api_')
+    try:
+        env = dict(os.environ, XHS_DIR=XHS_DIR or '', XHS_COOKIE_FILE=XHS_COOKIE_FILE or '')
+        r = subprocess.run([XHS_VENV, script, url, tmp], capture_output=True, text=True, timeout=420, env=env)
+        if r.returncode != 0:
+            log.warning(f'签名接口返回非零退出码: {r.returncode}')
+            return False
+        out = (r.stdout or '').strip().splitlines()
+        data = json.loads(out[-1]) if out and out[-1].startswith('{') else {}
+        if not isinstance(data, dict) or data.get('ok') is not True:
+            return False
+        if video:
+            staged_video = []
+            for name in data.get('files', []) or []:
+                if not isinstance(name, str) or os.path.basename(name) != name:
+                    continue
+                src = os.path.join(tmp, name)
+                if not os.path.isfile(src):
+                    continue
+                ext = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
+                if ext in ('mp4', 'mov') and ('_live' not in name.lower()):
+                    staged_video.append((src, f'{title}.mp4'))
+                    break
+            if not staged_video:
+                return False
+            src, out_name = staged_video[0]
+            dst = os.path.join(d, out_name)
+            if os.path.exists(dst):
+                raise FileExistsError(f'目标视频已存在，拒绝覆盖: {dst}')
+            with open(src, 'rb') as f:
+                raw = f.read()
+            _write_exclusive(dst, raw)
+            SRC_TAG = ''
+            WARN.append('⚠️ 签名接口视频来源未知，无法确认是否有水印')
+            return True
+
+        api_nid = data.get('nid') or data.get('note_id') or data.get('noteId')
+        if not isinstance(api_nid, str) or api_nid.strip().lower() != nid.lower():
+            log.warning('签名接口返回缺少或错配目标 nid，拒绝采信')
+            return False
+        manifest = data.get('items') if isinstance(data.get('items'), list) else data.get('manifest')
+        if not isinstance(manifest, list) or not manifest:
+            log.warning('签名接口未返回逐张来源映射清单，拒绝按文件数或文件名序号假称完整')
+            return False
+
+        expected_count = len(image_list)
+        entry_sources = [_xhs_entry_sources(im) for im in image_list]
+        verified_indices = []
+        staged_images = []
+        for item in manifest:
+            if not isinstance(item, dict):
+                return False
+            idx = item.get('index')
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 1 or idx > expected_count:
+                return False
+            name = item.get('file') or item.get('filename')
+            if not isinstance(name, str) or not name or os.path.basename(name) != name:
+                return False
             src = os.path.join(tmp, name)
             if not os.path.isfile(src):
-                continue
-            m = re.search(r"_(\d+)\.[A-Za-z0-9]+$", name)
-            idx = m.group(1) if m else str(got + 1)
-            ext = name.rsplit(".", 1)[-1].lower()
-            if video and ext in ("mp4", "mov") and "_live" not in name.lower():
-                dst = os.path.join(d, f"{title}.mp4")
-            else:
-                dst = os.path.join(d, f"{title}_{idx}.{ext}")
-            shutil.move(src, dst)
-            got += 1
-        if got:
-            SRC_TAG = "" if video else "orig"
-            if video:
-                WARN.append("⚠️ 签名接口视频来源未知，无法确认是否有水印")
-            return True
-        return False
+                return False
+            fid_expected, _orig, _u, cand_urls, _live = entry_sources[idx - 1]
+            expected_urls = set(cand_urls)
+            item_fid = item.get('fileId') if item.get('fileId') is not None else item.get('file_id')
+            item_url = item.get('source_url') if item.get('source_url') is not None else item.get('url')
+            if item_fid is None and item_url is None:
+                return False
+            if item_fid is not None:
+                if not isinstance(item_fid, str) or not fid_expected or item_fid.strip() != fid_expected:
+                    return False
+            if item_url is not None:
+                norm_item_url = _norm_xhs_url(item_url)
+                if not norm_item_url or norm_item_url not in expected_urls:
+                    return False
+            with open(src, 'rb') as f:
+                raw = f.read()
+            real_ext = _validate_image_bytes(raw)
+            if real_ext is None:
+                return False
+            verified_indices.append(idx)
+            staged_images.append((idx, f'{title}_{idx}{real_ext}', raw))
+
+        check = check_gallery_completeness(image_list, verified_indices)
+        if not check.is_complete:
+            log.warning(f'签名接口图集完整性校验失败：{check.reason}')
+            return False
+
+        staged_live = []
+        live_items = data.get('live_items')
+        if isinstance(live_items, list):
+            seen_live_idx = set()
+            for litem in live_items:
+                if not isinstance(litem, dict):
+                    WARN.append('⚠️ 签名接口存在无法确认关联的实况条目，已跳过')
+                    continue
+                lidx = litem.get('index')
+                lname = litem.get('file') or litem.get('filename')
+                lurl = _norm_xhs_url(litem.get('source_url') or litem.get('url') or '')
+                if (
+                    isinstance(lidx, bool)
+                    or not isinstance(lidx, int)
+                    or lidx < 1
+                    or lidx > expected_count
+                    or lidx in seen_live_idx
+                    or not isinstance(lname, str)
+                    or os.path.basename(lname) != lname
+                ):
+                    WARN.append('⚠️ 签名接口实况索引或文件名异常，拒绝猜配')
+                    continue
+                expected_live_url = entry_sources[lidx - 1][4]
+                if not _xhs_live_url_matches(lurl, expected_live_url):
+                    WARN.append(f'⚠️ 签名接口第 {lidx} 张实况来源无法核对，拒绝猜配')
+                    continue
+                lsrc = os.path.join(tmp, lname)
+                if not os.path.isfile(lsrc):
+                    continue
+                with open(lsrc, 'rb') as f:
+                    lraw = f.read()
+                if not _is_valid_live_video_bytes(lraw):
+                    WARN.append(f'⚠️ 签名接口第 {lidx} 张实况文件非有效视频，已跳过')
+                    continue
+                seen_live_idx.add(lidx)
+                staged_live.append((f'{title}_live{lidx}.mp4', lraw))
+        elif data.get('live'):
+            WARN.append('⚠️ 签名接口返回未绑定索引与来源的实况文件，拒绝猜配')
+
+        planned_names = [fname for _, fname, _ in staged_images] + [lname for lname, _ in staged_live]
+        _check_no_collision(d, planned_names, title, verified_indices)
+        for _, fname, raw in staged_images:
+            _write_exclusive(os.path.join(d, fname), raw)
+        for lname, lraw in staged_live:
+            _write_exclusive(os.path.join(d, lname), lraw)
+        SRC_TAG = 'orig'
+        return True
+    except FileExistsError:
+        raise
     except Exception as e:
-        log.warning(f"签名接口下载失败: {e}")
+        log.warning(f'签名接口下载失败: {e}')
         return False
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
 
 
 def _img_ext(data):
@@ -850,36 +1407,22 @@ def _img_ext(data):
 
 
 def _xhs_state_media(note):
-    """state 的 imageList → [(图 url, 实况视频 url)]（实况视频没有则为空串）"""
+    """state 的 imageList → [(图 url, 原图 url, 实况视频 url)]（实况视频没有则为空串）。
+    不擅自忽略任何源图条目；若 imageList 含非法条目则抛出 ValueError。"""
+    if not isinstance(note, dict):
+        return []
+    raw_list = note.get('imageList')
+    if not raw_list:
+        return []
+    check = check_gallery_completeness(raw_list, [])
+    if check.expected_count is None:
+        raise ValueError(f'imageList 存在不可验证条目: {check.reason}')
     out = []
-    for im in (note.get("imageList") or []):
-        if not isinstance(im, dict):
-            continue
-        url = im.get("urlDefault") or im.get("urlPre") or im.get("url") or ""
-        if not url:
-            for info in (im.get("infoList") or []):
-                if isinstance(info, dict) and info.get("imageScene") == "WB_DFT" and info.get("url"):
-                    url = info["url"]
-                    break
-        if not url:
-            for info in (im.get("infoList") or []):
-                if isinstance(info, dict) and info.get("url"):
-                    url = info["url"]
-                    break
-        live = ""
-        for arr in (im.get("stream") or {}).values():
-            if isinstance(arr, list) and arr:
-                live = _unesc((arr[0] or {}).get("masterUrl") or (arr[0] or {}).get("url") or "")
-                if live:
-                    break
-        lp = im.get("livePhoto")
-        if isinstance(lp, str) and lp.startswith("http"):
-            live = _unesc(lp)
-        # 原图直链（无水印）：ci.xiaohongshu.com/<fileId>；state 里那些 !h5_1080jpg 带水印
-        fid = im.get("fileId") or ""
-        orig = f"https://ci.xiaohongshu.com/{fid}?imageView2/format/png" if fid else ""
-        out.append((_unesc(url), orig, live))
+    for im in raw_list:
+        _fid, orig, url, _cands, live = _xhs_entry_sources(im)
+        out.append((url, orig, live))
     return out
+
 
 
 def _finalize_live_pairs(d, title):
@@ -887,201 +1430,241 @@ def _finalize_live_pairs(d, title):
     接口就是这么命名的）与同序号图片配对转成同名 .mov。返回转换个数。"""
     from utils import make_live_photo
     conv = 0
-    for p in sorted(glob.glob(os.path.join(d, f"{title}_*.mp4"))):
-        name = os.path.basename(p)
-        m = re.search(r"_live(\d+)\.mp4$", name, re.I) or re.search(r"_(\d+)\.mp4$", name, re.I)
+    if not os.path.isdir(d):
+        return 0
+    pat = re.compile('^' + re.escape(title) + r'_(?:live)?([1-9]\d*)\.mp4$', re.I)
+    by_idx = {}
+    for name in sorted(os.listdir(d)):
+        p = os.path.join(d, name)
+        if not os.path.isfile(p):
+            continue
+        m = pat.fullmatch(name)
         if not m:
             continue
-        idx = m.group(1)
-        img = None
-        for ext in (".png", ".jpg", ".jpeg", ".webp"):
-            cand = os.path.join(d, f"{title}_{idx}{ext}")
+        idx = int(m.group(1))
+        by_idx.setdefault(idx, []).append(p)
+    for idx, paths in sorted(by_idx.items()):
+        if len(paths) != 1:
+            msg = f'⚠️ 第 {idx} 张存在多个候选实况文件，关联冲突无法确认，拒绝猜配'
+            log.warning(msg)
+            WARN.append(msg)
+            continue
+        p = paths[0]
+        try:
+            with open(p, 'rb') as f:
+                lraw = f.read()
+        except Exception as e:
+            log.warning(f'读取实况文件失败 {p}: {e}')
+            continue
+        if not _is_valid_live_video_bytes(lraw):
+            msg = f'⚠️ 第 {idx} 张实况文件非有效视频，已跳过配对'
+            log.warning(msg)
+            WARN.append(msg)
+            continue
+        imgs = []
+        for ext in _IMAGE_EXTS:
+            cand = os.path.join(d, f'{title}_{idx}{ext}')
             if os.path.isfile(cand):
-                img = cand
-                break
-        if not img:
+                imgs.append(cand)
+        if len(imgs) != 1:
+            msg = f'⚠️ 第 {idx} 张实况缺少唯一配对图片，关联无法确认，拒绝猜配'
+            log.warning(msg)
+            WARN.append(msg)
+            continue
+        img = imgs[0]
+        mov_path = os.path.splitext(img)[0] + '.mov'
+        if os.path.exists(mov_path):
+            msg = f'⚠️ 第 {idx} 张实况目标 .mov 已存在，拒绝覆盖: {mov_path}'
+            log.warning(msg)
+            WARN.append(msg)
             continue
         try:
             make_live_photo(img, p)
             conv += 1
         except Exception as e:
-            log.warning(f"实况转 mov 失败 {p}: {e}")
+            log.warning(f'实况转 mov 失败 {p}: {e}')
     if conv:
-        WARN.append(f"{conv} 个实况已转 iPhone Live Photo 格式（同名 .mov）")
+        WARN.append(f'{conv} 个实况已转 iPhone Live Photo 格式（同名 .mov）')
     return conv
 
 
+
 def xhs_download_images(html, nid, title, author, real_url):
-    """图文/实况: 签名接口原图 → 页面 JSON(imageList) 直下 → XHS-Downloader → sns-webpic 兜底。
-    Live 图: 配对的 mp4 转成与图同名的 .mov（iPhone 实况格式）"""
+    """图文/实况: 仅在目标 nid 明确绑定且 imageList 可验证时下载。
+    通道顺序: 签名接口原图（需可验证映射） → 页面 JSON(imageList) 原图优先直下 →
+    XHS-Downloader / sns-webpic 兜底（无法证明来源映射时拒绝报完整）。
+    遇同名目录/文件直接失败，绝不覆盖、移动或删除已有媒体。"""
     global SRC_TAG
-    SRC_TAG = ""
-    d = os.path.join(MEDIA, "小红书", today(), title)
-    os.makedirs(os.path.dirname(d), exist_ok=True)
-    os.mkdir(d)  # 同名目录存在则明确失败，不改动既有收藏
+    SRC_TAG = ''
+    note = xhs_note_state(html, nid)
+    if not note:
+        raise RuntimeError('小红书图文身份无法核验：页面未明确匹配目标笔记')
+    image_list = note.get('imageList')
+    source_check = check_gallery_completeness(image_list, [])
+    if source_check.expected_count is None:
+        raise RuntimeError(f'小红书图文来源无法核验：{source_check.reason}')
 
-    # 1) 优先走签名接口（原图 + 实况 Live）
-    if xhs_api_download(nid, real_url, title, d):
-        _finalize_live_pairs(d, title)
-        gen_thumb(d, title, is_video=False)
-        return _xhs_rel(d)
+    d = os.path.join(MEDIA, '小红书', today(), title)
+    if os.path.exists(d):
+        raise FileExistsError(f'目标目录或文件已存在，拒绝覆盖: {d}')
 
-    # 2) 页面 JSON 的 imageList（HTTP 壳页没有，浏览器渲染后才有）
-    note = xhs_note_state(html)
-    pairs = _xhs_state_media(note)
-    if pairs:
-        ok, live_pairs = 0, []
-        for i, (u, orig, live) in enumerate(pairs, 1):
+    stage_dir = tempfile.mkdtemp(prefix='xhs_stage_')
+    last_reason = '所有可验证通道均未获得完整图集'
+    try:
+        if xhs_api_download(nid, real_url, title, stage_dir, image_list=image_list):
+            _commit_staged_gallery(stage_dir, d, title, image_list)
+            _finalize_live_pairs(d, title)
+            gen_thumb(d, title, is_video=False)
+            return _xhs_rel(d)
+
+        for leftover in os.listdir(stage_dir):
+            p = os.path.join(stage_dir, leftover)
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                os.remove(p)
+
+        pairs = _xhs_state_media(note)
+        verified_indices = []
+        live_pairs = []
+        for i, (im, (_u, _orig, live)) in enumerate(zip(image_list, pairs), 1):
+            _fid, _e_orig, _e_u, cand_urls, _e_live = _xhs_entry_sources(im)
             data = None
-            for _cand in (orig, u):
-                if not _cand:
-                    continue
+            real_ext = None
+            for _cand in cand_urls:
                 try:
-                    _d = fetch(_cand, timeout=90, referer="https://www.xiaohongshu.com/")
+                    _d = fetch(_cand, timeout=90, referer='https://www.xiaohongshu.com/')
                 except Exception:
                     continue
-                if _d and len(_d) >= 1000:
+                _ext = _validate_image_bytes(_d)
+                if _ext is not None:
                     data = _d
+                    real_ext = _ext
                     break
-            if not data:
+            if data is None:
                 continue
-            with open(os.path.join(d, f"{title}_{i}{_img_ext(data)}"), "wb") as f:
-                f.write(data)
-            ok += 1
+            _write_exclusive(os.path.join(stage_dir, f'{title}_{i}{real_ext}'), bytes(data))
+            verified_indices.append(i)
             if live:
                 live_pairs.append((i, live))
-        if ok:
+
+        direct_check = check_gallery_completeness(image_list, verified_indices)
+        if direct_check.is_complete:
+            _commit_staged_gallery(stage_dir, d, title, image_list)
             _download_xhs_live_photos(live_pairs, d, title)
             gen_thumb(d, title, is_video=False)
             return _xhs_rel(d)
-        log.warning("小红书 imageList 里的图全下失败，继续降级")
+        last_reason = f'imageList 直下不完整（{direct_check.reason}）'
+        log.warning(f'小红书 {last_reason}，拒绝按部分结果报成功')
 
-    # ── 解析 Live 图视频 URL（小红书页面 imageList 里的 livePhoto 字段）──
-    # 格式: "livePhotoUrl":"https://.../xxx.mp4" 或 "livePhoto":"..."
-    live_urls = re.findall(r'"livePhoto(?:Url)?":"([^"]+\.mp4[^"]*)"', html)
-    live_urls = [_unesc(u) for u in live_urls]
-    # 去重保序
-    seen_live, live_picked = set(), []
-    for u in live_urls:
-        if u not in seen_live:
-            seen_live.add(u)
-            live_picked.append(u)
+        if XHS_COOKIE_FILE and os.path.isfile(XHS_COOKIE_FILE) and XHS_VENV and os.path.isfile(XHS_VENV):
+            tok = re.search('xsec_token=([A-Za-z0-9_\\-]+=*)', real_url or '')
+            url = f'https://www.xiaohongshu.com/discovery/item/{nid}'
+            if tok:
+                url += f'?xsec_source=app_share&xsec_token={tok.group(1)}'
+            with open(XHS_COOKIE_FILE, encoding='utf-8') as cf:
+                cookie = cf.read().strip()
+            work = tempfile.mkdtemp(prefix='xhs_worker_')
+            try:
+                subprocess.run(
+                    [
+                        XHS_VENV,
+                        os.path.join(XHS_DIR, 'main.py'),
+                        '--url',
+                        url,
+                        '--cookie',
+                        cookie,
+                        '--work_path',
+                        work,
+                        '--image_format',
+                        'PNG',
+                        '--download_record',
+                        'false',
+                    ],
+                    capture_output=True,
+                    timeout=150,
+                )
+                log.warning('XHS-Downloader 通道无法证明文件与目标 imageList 的逐张来源映射，拒绝按文件数或文件名序号报完整')
+            except Exception as e:
+                log.warning(f'XHS-Downloader 通道异常: {e}')
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
 
-    if XHS_COOKIE_FILE and os.path.isfile(XHS_COOKIE_FILE) and XHS_VENV and os.path.isfile(XHS_VENV):
-        tok = re.search(r"xsec_token=([A-Za-z0-9_\-]+)=", real_url or "")
-        url = f"https://www.xiaohongshu.com/discovery/item/{nid}"
-        if tok:
-            url += f"?xsec_source=app_share&xsec_token={tok.group(1)}="
-        cookie = open(XHS_COOKIE_FILE, encoding="utf-8").read().strip()
-        work = tempfile.mkdtemp(prefix="xhs_worker_")
-        try:
-            subprocess.run(
-                [XHS_VENV, os.path.join(XHS_DIR, "main.py"),
-                 "--url", url, "--cookie", cookie, "--work_path", work,
-                 "--image_format", "PNG", "--download_record", "false"],
-                capture_output=True, timeout=150)
-            pngs = glob.glob(os.path.join(work, "Download", "**", "*.png"), recursive=True)
-            seen = set()
-            uniq = []
-            for x in pngs:
-                key = os.path.basename(x)
-                if key in seen:
-                    continue
-                seen.add(key)
-                uniq.append(x)
-            pngs = sorted(uniq)
-            if pngs:
-                for i, p in enumerate(pngs, 1):
-                    shutil.copy(p, os.path.join(d, f"{title}_{i}.png"))
-                # Live 图配对（XHS-Downloader 不下 live 视频，单独抓）
-                _download_xhs_live_photos(live_picked, d, title)
-                gen_thumb(d, title, is_video=False)
-                return _xhs_rel(d)
-        except Exception:
-            pass
-    # 降级: sns-webpic 直抓(可能带水印)
-    SRC_TAG = "render"
-    WARN.append("⚠️ 图文使用渲染图降级，可能带水印")
-    urls = re.findall(r'https?://sns-webpic[^"\\s\\]|\\"\\'']+', html)
-    urls = [u for u in urls if "h5_1080" in u or "!nd_prv" in u or "!nd_dft" in u]
-    seen, picked = set(), []
-    for u in urls:
-        if u not in seen:
-            seen.add(u)
-            picked.append(u.replace("\\u002F", "/"))
-    if not picked:
-        picked = re.findall(r'https?://sns-webpic-qc\.xhscdn\.com[^"\\s\\]+?h5_1080[^"\\s]*', html)
-        picked = [u.replace("\\u002F", "/") for u in picked]
-        seen, dedup = set(), []
-        for u in picked:
-            if u not in seen:
-                seen.add(u)
-                dedup.append(u)
-        picked = dedup
-    ok = 0
-    for i, u in enumerate(picked[:20], 1):
-        try:
-            data = fetch(u, timeout=60, referer="https://www.xiaohongshu.com/")
-            open(os.path.join(d, f"{title}_{i}.jpg"), "wb").write(data)
-            ok += 1
-        except Exception:
-            pass
-    if ok == 0:
-        raise RuntimeError("小红书图文下载失败(无水印+水印都拿不到)")
-    # Live 图配对
-    _download_xhs_live_photos(live_picked, d, title)
-    gen_thumb(d, title, is_video=False)
-    return _xhs_rel(d)
+        log.warning('sns-webpic 页面正则兜底无法证明与目标 imageList 的逐张映射，拒绝报完整')
+        raise RuntimeError(f'小红书图文下载失败：{last_reason}，且无其他可验证来源映射的通道')
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
 
 
 def _download_xhs_live_photos(live_urls, d, title):
     """下载小红书 Live 图配对视频，转成 iPhone Live Photo 格式。
-    - 下载 mp4 → 转 mov → 注入 Apple 元数据（ContentIdentifier + MediaGroupUUID）
-    - 配对图片必须已存在（{title}_{i}.png/jpg/webp）
-    - live_urls 支持两种形状：['url', ...] 或 [(图序号, 'url'), ...]（后者能精确配对）
+    - 仅接受显式 (图序号, url) 配对，无法确认关联的条目只告警、绝不猜配
+    - 不截断 20 张；校验真实 MP4/MOV 视频头，拒绝把 HTML 当实况
+    - 不覆盖或删除已有媒体文件
     - 失败不阻塞图文入库（锦上添花）"""
     if not live_urls:
         return
     from utils import make_live_photo
     ok = 0
     converted = 0
-    for n, item in enumerate(live_urls[:20], 1):
-        if isinstance(item, (tuple, list)) and len(item) == 2:
-            i, u = item[0], item[1]
-        else:
-            i, u = n, item
-        # 视频先下到临时 mp4
-        tmp_mp4 = os.path.join(d, f"{title}_live{i}.mp4")
+    seen_idx = set()
+    for item in live_urls:
+        if not (isinstance(item, (tuple, list)) and len(item) == 2):
+            msg = '⚠️ 检测到缺少图片序号绑定的实况链接，无法确认关联，拒绝猜配'
+            log.warning(msg)
+            WARN.append(msg)
+            continue
+        i, u = (item[0], item[1])
+        if isinstance(i, bool) or not isinstance(i, int) or i < 1 or i in seen_idx:
+            msg = f'⚠️ 实况索引非法或重复（{i!r}），无法确认关联，拒绝猜配'
+            log.warning(msg)
+            WARN.append(msg)
+            continue
+        norm_u = _norm_xhs_url(u)
+        if not norm_u:
+            msg = f'⚠️ 第 {i} 张实况链接无效，已跳过'
+            log.warning(msg)
+            WARN.append(msg)
+            continue
+        seen_idx.add(i)
+        imgs = []
+        for ext in _IMAGE_EXTS:
+            cand = os.path.join(d, f'{title}_{i}{ext}')
+            if os.path.isfile(cand):
+                imgs.append(cand)
+        if len(imgs) != 1:
+            msg = f'⚠️ 第 {i} 张实况缺少唯一配对图片，无法确认关联，拒绝下载配对'
+            log.warning(msg)
+            WARN.append(msg)
+            continue
+        img = imgs[0]
+        tmp_mp4 = os.path.join(d, f'{title}_live{i}.mp4')
+        mov_path = os.path.splitext(img)[0] + '.mov'
+        if os.path.exists(tmp_mp4) or os.path.exists(mov_path):
+            msg = f'⚠️ 第 {i} 张实况目标文件已存在，拒绝覆盖'
+            log.warning(msg)
+            WARN.append(msg)
+            continue
         try:
-            data = fetch(u, timeout=60, referer="https://www.xiaohongshu.com/")
-            if len(data) < 1000:
+            data = fetch(norm_u, timeout=60, referer='https://www.xiaohongshu.com/')
+            if not _is_valid_live_video_bytes(data):
+                msg = f'⚠️ 第 {i} 张实况下载内容非有效视频，已跳过'
+                log.warning(msg)
+                WARN.append(msg)
                 continue
-            with open(tmp_mp4, "wb") as f:
-                f.write(data)
+            _write_exclusive(tmp_mp4, bytes(data))
             ok += 1
-            # 找配对的图片（XHS-Downloader 存 png，sns-webpic 存 jpg，state 原图可能是 webp）
-            img = None
-            for ext in (".png", ".jpg", ".jpeg", ".webp"):
-                cand = os.path.join(d, f"{title}_{i}{ext}")
-                if os.path.isfile(cand):
-                    img = cand
-                    break
-            if img:
-                # 转成 iPhone Live Photo（mp4→mov + exiftool 注入元数据）
-                make_live_photo(img, tmp_mp4)
-                converted += 1
-            else:
-                try:
-                    os.remove(tmp_mp4)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+            make_live_photo(img, tmp_mp4)
+            converted += 1
+        except Exception as e:
+            log.warning(f'第 {i} 张实况处理失败: {e}')
     if ok > 0:
-        msg = f"已下载 {ok} 个 Live 图"
+        msg = f'已下载 {ok} 个 Live 图'
         if converted > 0:
-            msg += f"，{converted} 个已转 iPhone Live Photo 格式"
+            msg += f'，{converted} 个已转 iPhone Live Photo 格式'
         WARN.append(msg)
+
 
 
 def _xhs_rel(d):
@@ -1090,35 +1673,49 @@ def _xhs_rel(d):
     return os.path.join("小红书", today(), os.path.basename(d.rstrip("/")))
 
 
-def download_xiaohongshu(url):
+def download_xiaohongshu(url, *, include_author=False):
     real, nid, tok, typ = xhs_expand(url)
     html, _ = xhs_get_page(real, nid, tok)
-    meta = parse_xhs_meta(html)
+    meta = parse_xhs_meta(html) or {}
     note = xhs_note_state(html, nid)
-    if not note and (typ == "video" or meta.get("has_video") or '"masterUrl"' in html):
-        raise RuntimeError("小红书视频身份无法核验：页面未明确匹配目标笔记")
-    ntype = (note.get("type") or "").lower()
-    title = clean_title(meta["title"] or "")
+    if not note:
+        if typ == 'video' or meta.get('has_video') or '"masterUrl"' in (html or ''):
+            raise RuntimeError('小红书视频身份无法核验：页面未明确匹配目标笔记')
+        raise RuntimeError('小红书图文身份无法核验：页面未明确匹配目标笔记')
+    ntype = (note.get('type') or '').lower()
+    title = clean_title(meta.get('title') or '')
     if not title:
-        # 视频笔记 state 里 title 常为空，用正文首句兜底
-        title = clean_title((note.get("title") or "") or (note.get("desc") or "")) or ""
-    title = title or "小红书笔记"
-    author = meta["author_name"] or (((note.get("user") or {}).get("nickname")) or "小红书用户")
-    avatar = meta["author_avatar"] or ((note.get("user") or {}).get("avatar"))
+        title = clean_title((note.get('title') or '') or (note.get('desc') or '')) or ''
+    title = title or '小红书笔记'
+    user = note.get('user') if isinstance(note.get('user'), dict) else {}
+    author = ''
+    for key in ('nickname', 'nickName'):
+        val = user.get(key)
+        if isinstance(val, str) and val.strip():
+            author = val.strip()
+            break
+    author = author or '小红书用户'
+    raw_avatar = user.get('avatar')
+    avatar = raw_avatar.strip() if isinstance(raw_avatar, str) and raw_avatar.strip() else None
     cands = xhs_stream_urls(html, nid)
-    has_live = bool(re.search(r'"livePhoto"\s*:\s*true', html or ""))
+    raw_images = note.get('imageList')
+    has_live = isinstance(raw_images, list) and any(
+        isinstance(im, dict) and bool(im.get('livePhoto')) for im in raw_images
+    )
     if ntype:
-        is_video = (ntype == "video")          # state 里的 type 最权威
-    elif has_live or not (typ == "video" or meta["has_video"] or cands):
-        is_video = False                       # 实况/图文笔记里的 mp4 只是 Live 片段
+        is_video = ntype == 'video'
+    elif has_live or not (typ == 'video' or meta.get('has_video') or cands):
+        is_video = False
     else:
-        raise XhsFatal("笔记 state 缺 type 字段，无法排除实况片段，拒绝按视频下载")
+        raise XhsFatal('笔记 state 缺 type 字段，无法排除实况片段，拒绝按视频下载')
     if is_video:
         rel = xhs_download_video(html, nid, title, author, real_url=real)
-        return rel, title, "小红书", avatar
     else:
         rel = xhs_download_images(html, nid, title, author, real)
-        return rel, title, "小红书", avatar
+    if include_author:
+        return (rel, title, '小红书', avatar, author)
+    return (rel, title, '小红书', avatar)
+
 
 
 # ── 微博 ──────────────────────────────────────────────
@@ -1158,7 +1755,7 @@ def download_weibo(url):
     images = data.get("images") or []
 
     if not video_url and not images:
-        raise RuntimeError("微博无媒体(图/视频都没有)")
+        raise NoMediaSkip("微博纯文字/无媒体")
 
     base = os.path.join(MEDIA, "微博", today(), title)
     os.makedirs(base, exist_ok=True)
@@ -1278,7 +1875,7 @@ def download_weibo(url):
 
 # ── X / Twitter ──────────────────────────────────────────────
 def download_x(url):
-    """X/Twitter 链接下载"""
+    """X/Twitter 链接下载（支持多图 / 多视频 / GIF 混排，全部落地）"""
     url = re.sub(r'/video/\d+', '', url)
     m = re.search(r'/([^/]+)/status/(\d+)', url)
     if not m:
@@ -1292,53 +1889,198 @@ def download_x(url):
     author = (tweet.get("author") or {}).get("name") or "未知作者"
     media_all = (tweet.get("media") or {}).get("all") or []
     if not media_all:
-        raise RuntimeError("X 推文无媒体")
+        raise NoMediaSkip("X 推文无媒体")
 
     if text:
         title = clean_title(text[:60]) or f"{author}_{tid[-8:]}"
     else:
         title = f"{author}_{tid[-8:]}"
+    title = sanitize_filename(title) or f"{author}_{tid[-8:]}"
 
-    videos = [m_ for m_ in media_all if m_.get("type") in ("video", "gif")]
-    if videos:
-        variants = videos[0].get("variants") or []
-        mp4s = [v for v in variants if v.get("content_type") == "video/mp4"]
-        if mp4s:
-            best = max(mp4s, key=lambda v: v.get("bitrate", 0))
-            vurl = best["url"]
-            ext = "mp4"
+    items = []  # (media_url, ext)
+    for med in media_all:
+        mt = (med.get("type") or "").lower()
+        if mt in ("video", "gif"):
+            variants = med.get("variants") or []
+            mp4s = [v for v in variants
+                    if v.get("content_type") == "video/mp4" or str(v.get("url", "")).endswith(".mp4")]
+            u = ""
+            if mp4s:
+                u = max(mp4s, key=lambda v: v.get("bitrate", 0) or 0).get("url") or ""
+            if not u:
+                u = med.get("url") or ""
+            if u:
+                items.append((u, "mp4"))
         else:
-            vurl = videos[0].get("url")
-            ext = "mp4"
-    else:
-        vurl = media_all[0].get("url", "")
-        ext = "jpg"
-
-    if not vurl:
+            u = med.get("url") or ""
+            if u:
+                items.append((u, "jpg"))
+    if not items:
         raise RuntimeError("X 媒体 url 为空")
 
-    d = os.path.join(MEDIA, "X", today(), title)
-    os.makedirs(d, exist_ok=True)
-    path = os.path.join(d, f"{title}_1.{ext}")
-
+    d_dir = os.path.join(MEDIA, "X", today(), title)
+    os.makedirs(d_dir, exist_ok=True)
     proxy_handler = urllib.request.ProxyHandler({"http": PROXY_URL, "https": PROXY_URL})
     opener = urllib.request.build_opener(proxy_handler)
     opener.addheaders = [("User-Agent", UA_D)]
-    try:
-        with opener.open(vurl, timeout=120) as r:
-            data = r.read()
-    except Exception:
-        with urllib.request.urlopen(urllib.request.Request(vurl, headers={"User-Agent": UA_D}), timeout=120) as r:
-            data = r.read()
-    with open(path, "wb") as f:
-        f.write(data)
 
-    gen_thumb(d, title, is_video=(ext == "mp4"))
+    saved = []
+    for i, (vurl, ext) in enumerate(items, 1):
+        fname = f"{title}.{ext}" if len(items) == 1 else f"{title}_{i}.{ext}"
+        path = os.path.join(d_dir, fname)
+        try:
+            with opener.open(vurl, timeout=120) as r:
+                data = r.read()
+        except Exception:
+            with urllib.request.urlopen(urllib.request.Request(
+                    vurl, headers={"User-Agent": UA_D}), timeout=120) as r:
+                data = r.read()
+        if not data:
+            continue
+        with open(path, "wb") as f:
+            f.write(data)
+        saved.append((path, ext))
+
+    if not saved:
+        raise RuntimeError("X 媒体下载失败")
+    first_path, first_ext = saved[0]
+    try:
+        gen_thumb_ffmpeg(first_path, os.path.join(d_dir, "_thumb.jpg"),
+                         is_image=(first_ext != "mp4"))
+    except Exception as e:
+        log.warning(f"X 封面生成失败: {str(e)[:80]}")
     return os.path.join("X", today(), title), title, "X", author
 
 
-# ── TikTok (tikwm API) ──────────────────────────────────────
-def download_tiktok(url):
+YTDLP_VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+YTDLP_MP4_FORMAT = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b"
+
+
+def _decode_output(val) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).decode("utf-8", "replace")
+    return str(val)
+
+
+def _build_ytdlp_argv(args, proxy_url=None) -> List[str]:
+    """拼装 yt-dlp 调用参数（纯函数）。"""
+    proxy = PROXY_URL if proxy_url is None else proxy_url
+    return [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "--no-warnings",
+        "--no-playlist",
+        "--proxy",
+        proxy or "",
+    ] + list(args)
+
+
+def _build_ytdlp_env(base_env=None) -> dict:
+    """构造前置 /app/vendor 到 PYTHONPATH 的环境变量字典（纯函数）。"""
+    env = dict(os.environ if base_env is None else base_env)
+    old_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{YTDLP_VENDOR_DIR}{os.pathsep}{old_pp}" if old_pp else YTDLP_VENDOR_DIR
+    )
+    return env
+
+
+def _run_ytdlp(args, timeout=600, *, run_fn=None):
+    """调用容器 /app/vendor 下的 yt-dlp；失败抛 RuntimeError(stderr 尾部 200 字)。"""
+    cmd = _build_ytdlp_argv(args)
+    env = _build_ytdlp_env()
+    runner = subprocess.run if run_fn is None else run_fn
+    r = runner(cmd, env=env, capture_output=True, timeout=timeout)
+    if r.returncode != 0:
+        err_text = _decode_output(r.stderr).strip()
+        if not err_text:
+            err_text = _decode_output(r.stdout).strip()
+        tail = err_text[-200:] if err_text else f"yt-dlp exited with code {r.returncode}"
+        raise RuntimeError(tail)
+    return r
+
+
+def normalize_youtube_url(url: str) -> str:
+    """将 YouTube 单视频 URL（watch?v= / youtu.be/<id> / shorts/<id>）或视频 ID
+    规范化为 https://www.youtube.com/watch?v=<id>（纯函数）。不合法抛 ValueError。"""
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("空的 YouTube 链接")
+    if not any(ch in raw for ch in "/.:?#&=") and _RE_YT_VID.fullmatch(raw):
+        return f"https://www.youtube.com/watch?v={raw}"
+
+    rel_cand = raw.lstrip("/")
+    if rel_cand.lower().startswith("watch?"):
+        qs = urllib.parse.parse_qs(rel_cand.split("?", 1)[1].split("#", 1)[0])
+        vid = (qs.get("v") or [""])[0].strip()
+        if vid and _RE_YT_VID.fullmatch(vid):
+            return f"https://www.youtube.com/watch?v={vid}"
+        raise ValueError(f"YouTube watch 链接缺少有效 v 参数: {url}")
+    if rel_cand.lower().startswith("shorts/"):
+        seg = rel_cand.split("/", 1)[1].split("?", 1)[0].split("#", 1)[0].strip("/")
+        seg = seg.split("/", 1)[0]
+        if seg and _RE_YT_VID.fullmatch(seg):
+            return f"https://www.youtube.com/watch?v={seg}"
+        raise ValueError(f"YouTube shorts 链接缺少有效视频 ID: {url}")
+
+    u = raw
+    if u.startswith("//"):
+        u = "https:" + u
+    elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", u):
+        if re.match(r"^(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be)(?:[:/?#]|$)", u, re.I):
+            u = "https://" + u
+        else:
+            raise ValueError(f"不支持的 YouTube 视频链接: {url}")
+
+    parts = urllib.parse.urlsplit(u)
+    host = (parts.hostname or "").lower()
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        segs = [s for s in parts.path.split("/") if s]
+        if segs and _RE_YT_VID.fullmatch(segs[0]):
+            return f"https://www.youtube.com/watch?v={segs[0]}"
+        raise ValueError(f"youtu.be 链接缺少有效视频 ID: {url}")
+
+    if host == "youtube.com" or host.endswith(".youtube.com"):
+        segs = [s for s in parts.path.split("/") if s]
+        if len(segs) == 1 and segs[0].lower() == "watch":
+            qs = urllib.parse.parse_qs(parts.query)
+            vid = (qs.get("v") or [""])[0].strip()
+            if vid and _RE_YT_VID.fullmatch(vid):
+                return f"https://www.youtube.com/watch?v={vid}"
+            raise ValueError(f"YouTube watch 链接缺少有效 v 参数: {url}")
+        if len(segs) >= 2 and segs[0].lower() in ("shorts", "live", "embed", "v"):
+            vid = segs[1]
+            if _RE_YT_VID.fullmatch(vid):
+                return f"https://www.youtube.com/watch?v={vid}"
+            raise ValueError(f"YouTube {segs[0]} 链接缺少有效视频 ID: {url}")
+        raise ValueError(f"不支持的 YouTube 视频路径: {url}")
+
+    raise ValueError(f"非 YouTube 域名: {url}")
+
+
+def _pick_downloaded_mp4(tmp_dir: str) -> str:
+    """在 yt-dlp 临时下载目录中定位产出的非空视频文件。"""
+    files = [
+        os.path.join(tmp_dir, fn)
+        for fn in os.listdir(tmp_dir)
+        if not fn.startswith(".")
+        and not fn.endswith((".part", ".ytdl", ".temp"))
+        and os.path.isfile(os.path.join(tmp_dir, fn))
+    ]
+    if not files:
+        raise RuntimeError("yt-dlp 未产出媒体文件")
+    mp4s = [p for p in files if p.lower().endswith(".mp4")]
+    picked = max(mp4s or files, key=os.path.getsize)
+    if os.path.getsize(picked) <= 0:
+        raise RuntimeError("yt-dlp 下载的媒体文件为空")
+    return picked
+
+
+# ── TikTok (yt-dlp + tikwm 兜底) ──────────────────────────────
+def _download_tiktok_tikwm(url):
     """TikTok 链接: tikwm API 解析 → 无水印视频/图片下载 → 归档。
     tikwm 返回 data.play(无水印mp4) / data.wmplay(带水印) / data.images(图文)。
     海外 CDN 需走代理。"""
@@ -1419,6 +2161,53 @@ def download_tiktok(url):
 
     gen_thumb(d, title, is_video=is_video)
     return os.path.join("TikTok", today(), title), title, "TikTok", author
+
+
+def _download_tiktok_ytdlp(url):
+    """TikTok 单条走 yt-dlp 下载，返回 (rel, title, 'TikTok', author)。"""
+    meta_res = _run_ytdlp(["-J", url])
+    info = json.loads(_decode_output(meta_res.stdout) or "{}")
+    author = (
+        (info.get("uploader") or info.get("creator") or info.get("uploader_id") or "").strip()
+        or "TikTok用户"
+    )
+    raw_title = (info.get("title") or info.get("description") or "").strip()
+    vid = str(info.get("id") or "").strip()
+    fallback_title = (
+        sanitize_filename(f"TikTok_{author[:20]}")
+        or (sanitize_filename(f"TikTok_{vid}") if vid else "")
+        or f"TikTok_{int(time.time())}"
+    )
+    title = sanitize_filename(clean_title(raw_title)) or fallback_title
+
+    tmp_dir = tempfile.mkdtemp(prefix="ytdlp_tt_")
+    try:
+        out_tmpl = os.path.join(tmp_dir, "%(id)s.%(ext)s")
+        _run_ytdlp(["-f", YTDLP_MP4_FORMAT, "-o", out_tmpl, url])
+        src_file = _pick_downloaded_mp4(tmp_dir)
+        rel = os.path.join("TikTok", today(), title)
+        d = os.path.join(MEDIA, rel)
+        os.makedirs(d, exist_ok=True)
+        shutil.move(src_file, os.path.join(d, f"{title}.mp4"))
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    gen_thumb(d, title, is_video=True)
+    return rel, title, "TikTok", author
+
+
+def download_tiktok(url):
+    """TikTok 链接下载：优先走 yt-dlp，失败时调用 _download_tiktok_tikwm 兜底。"""
+    try:
+        return _download_tiktok_ytdlp(url)
+    except Exception as ytdlp_err:
+        log.warning(f"TikTok yt-dlp 下载失败，尝试 tikwm 兜底: {ytdlp_err}")
+        try:
+            return _download_tiktok_tikwm(url)
+        except Exception as tikwm_err:
+            raise RuntimeError(
+                f"TikTok 下载失败 (yt-dlp: {ytdlp_err}; tikwm: {tikwm_err})"
+            ) from tikwm_err
 
 
 # ════════════════════════════════════════════════════════════
@@ -1563,26 +2352,144 @@ def _already_ingested(item_id: str) -> bool:
 
 
 
+def normalize_youtube_profile_url(url: str) -> str:
+    """将 YouTube 频道链接（/@handle、/@handle/videos、/channel/UC..、/c/..、/user/..）
+    先 strip query/hash，无 tab 时后接 /videos（纯函数）。不合法抛 ValueError。"""
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("空的 YouTube 频道链接")
+    u = raw
+    if u.startswith("//"):
+        u = "https:" + u
+    elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", u):
+        if re.match(r"^(?:(?:www|m)\.)?youtube\.com(?:[:/?#]|$)", u, re.I):
+            u = "https://" + u
+        else:
+            raise ValueError(f"不支持的 YouTube 频道链接: {url}")
+
+    parts = urllib.parse.urlsplit(u)
+    host = (parts.hostname or "").lower()
+    if not (host == "youtube.com" or host.endswith(".youtube.com")):
+        raise ValueError(f"非 YouTube 域名: {url}")
+
+    segs = [s for s in parts.path.split("/") if s]
+    if not segs:
+        raise ValueError(f"YouTube 频道链接缺少路径: {url}")
+
+    first = segs[0]
+    if first.startswith("@"):
+        if len(first) <= 1:
+            raise ValueError(f"YouTube @handle 为空: {url}")
+        norm_path = f"/{first}/videos" if len(segs) == 1 else f"/{first}/{segs[1]}"
+        return f"https://www.youtube.com{norm_path}"
+
+    low_first = first.lower()
+    if low_first in ("channel", "c", "user"):
+        if len(segs) < 2 or not segs[1].strip():
+            raise ValueError(f"YouTube /{low_first}/ 缺少频道标识: {url}")
+        ident = segs[1]
+        norm_path = (
+            f"/{low_first}/{ident}/videos"
+            if len(segs) == 2
+            else f"/{low_first}/{ident}/{segs[2]}"
+        )
+        return f"https://www.youtube.com{norm_path}"
+
+    raise ValueError(f"不支持的 YouTube 频道路径: {url}")
+
+
+def _is_youtube_profile_url(url: str) -> bool:
+    try:
+        normalize_youtube_profile_url(url)
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_youtube_entries(entries) -> List[str]:
+    """从 yt-dlp flat-playlist entries 提取并规范化为 https://www.youtube.com/watch?v=<id>（纯函数）。"""
+    urls: List[str] = []
+    seen = set()
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("_type") == "playlist":
+            continue
+        cand = str(entry.get("id") or "").strip() or str(
+            entry.get("url") or entry.get("webpage_url") or ""
+        ).strip()
+        if not cand:
+            continue
+        try:
+            watch_url = normalize_youtube_url(cand)
+        except ValueError:
+            fallback = str(entry.get("url") or entry.get("webpage_url") or "").strip()
+            if not fallback or fallback == cand:
+                continue
+            try:
+                watch_url = normalize_youtube_url(fallback)
+            except ValueError:
+                continue
+        if watch_url not in seen:
+            seen.add(watch_url)
+            urls.append(watch_url)
+    return urls
+
+
+def parse_youtube_profile(url: str) -> List[str]:
+    """YouTube 频道/主页 → 最新 N 条视频 URL（走 yt-dlp --flat-playlist）。"""
+    try:
+        target_url = normalize_youtube_profile_url(url)
+    except ValueError as e:
+        raise RuntimeError(str(e)) from e
+    res = _run_ytdlp([
+        "--flat-playlist", "-J", "--playlist-end", str(PROFILE_MAX), target_url,
+    ])
+    data = json.loads(_decode_output(res.stdout) or "{}")
+    urls = _parse_youtube_entries(data.get("entries") or [])
+    return urls[:PROFILE_MAX]
+
+
+def _parse_tiktok_entries(entries, username: str) -> List[str]:
+    """从 yt-dlp flat-playlist entries 组成 TikTok 单视频 URL（entries 有 url 直接用，否则用 id 拼）。"""
+    urls: List[str] = []
+    seen = set()
+    clean_user = (username or "").lstrip("@").strip("/")
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        raw_url = str(entry.get("url") or entry.get("webpage_url") or "").strip()
+        u = ""
+        if raw_url:
+            if raw_url.startswith(("http://", "https://")):
+                u = raw_url
+            elif raw_url.startswith("//"):
+                u = "https:" + raw_url
+            elif raw_url.startswith("/"):
+                u = "https://www.tiktok.com" + raw_url
+        if not u:
+            vid = str(entry.get("id") or "").strip()
+            if vid and clean_user:
+                u = f"https://www.tiktok.com/@{clean_user}/video/{vid}"
+        if u and u not in seen:
+            seen.add(u)
+            urls.append(u)
+    return urls
+
+
 def parse_tiktok_profile(url: str) -> List[str]:
-    """TikTok 主页 → 最新 N 条视频 URL。
-    tikwm API: /api/user/posts?username=xxx&count=20"""
-    m = re.search(r"tiktok\.com/@([\w.]+)", url)
+    """TikTok 主页 → 最新 N 条视频 URL（走 yt-dlp --flat-playlist）。"""
+    m = re.search(r"tiktok\.com/@([\w.\-]+)", url or "")
     if not m:
         raise RuntimeError("TikTok 主页格式错（需 /@username）")
     username = m.group(1)
-    api = f"https://www.tikwm.com/api/user/posts?username={urllib.parse.quote(username)}&count={PROFILE_MAX}"
-    resp = fetch(api, timeout=30)
-    d = json.loads(resp.decode("utf-8", "ignore"))
-    if d.get("code") != 0:
-        raise RuntimeError(f"tikwm 主页解析失败: {d.get('msg', '?')}")
-    videos = (d.get("data") or {}).get("videos") or []
-    items = []
-    for v in videos:
-        vid = v.get("video_id") or v.get("id")
-        if vid:
-            items.append((int(v.get("create_time") or 0), f"https://www.tiktok.com/@{username}/video/{vid}"))
-    items.sort(key=lambda x: -x[0])              # 发布时间倒序（最新在前）
-    return [u for _, u in items[:PROFILE_MAX]]
+    profile_url = f"https://www.tiktok.com/@{username}"
+    res = _run_ytdlp([
+        "--flat-playlist", "-J", "--playlist-end", str(PROFILE_MAX), profile_url,
+    ])
+    data = json.loads(_decode_output(res.stdout) or "{}")
+    urls = _parse_tiktok_entries(data.get("entries") or [], username)
+    return urls[:PROFILE_MAX]
 
 
 def parse_weibo_profile(url: str) -> List[str]:
@@ -1604,27 +2511,54 @@ def parse_weibo_profile(url: str) -> List[str]:
     api = f"https://m.weibo.cn/api/container/getIndex?type=uid&value={uid}&containerid=107603{uid}"
     headers = {"User-Agent": UA_I, "Referer": f"https://m.weibo.cn/profile/{uid}",
                "X-Requested-With": "XMLHttpRequest"}
-    req = urllib.request.Request(api, headers=headers)
-    resp = _OPENER.open(req, timeout=20).read().decode("utf-8", "ignore")
-    d = json.loads(resp)
-    cards = d.get("data", {}).get("cards", [])
+    try:
+        _wb_ck = os.path.expanduser("~/.hermes/workspace/weibo_cookie.txt")
+        if os.path.isfile(_wb_ck):
+            with open(_wb_ck, encoding="utf-8") as _f:
+                _ck = _f.read().strip()
+            if _ck:
+                headers["Cookie"] = _ck
+    except Exception:
+        pass
     items = []
-    for card in cards:
-        mblog = card.get("mblog")
-        if not mblog:
-            continue
-        bid = mblog.get("bid")
-        if not bid:
-            continue
-        ts = 0
-        try:
-            import email.utils
-            ts = int(email.utils.parsedate_to_datetime(mblog.get("created_at") or "").timestamp())
-        except Exception:
+    since_id = ""
+    for _page in range(3):
+        papi = api + (f"&since_id={since_id}" if since_id else "")
+        req = urllib.request.Request(papi, headers=headers)
+        resp = _OPENER.open(req, timeout=20).read().decode("utf-8", "ignore")
+        d = json.loads(resp)
+        data = d.get("data") or {}
+        cards = data.get("cards", [])
+        for card in cards:
+            mblog = card.get("mblog")
+            if not mblog:
+                continue
+            bid = mblog.get("bid")
+            mid = mblog.get("id") or mblog.get("mid")
+            if not bid and not mid:
+                continue
             ts = 0
-        items.append((ts, f"https://m.weibo.cn/detail/{bid}"))
-    items.sort(key=lambda x: -x[0])              # 发布时间倒序（最新在前）
-    return [u for _, u in items[:PROFILE_MAX]]
+            try:
+                import email.utils
+                ts = int(email.utils.parsedate_to_datetime(mblog.get("created_at") or "").timestamp())
+            except Exception:
+                ts = 0
+            if mid:
+                items.append((ts, f"https://weibo.com/{uid}/{mid}"))
+            else:
+                items.append((ts, f"https://m.weibo.cn/detail/{bid}"))
+        if len(items) >= PROFILE_MAX:
+            break
+        since_id = str((data.get("cardlistInfo") or {}).get("since_id") or "")
+        if not since_id:
+            break
+    # 去重（翻页边界可能重复）
+    seen = set(); uniq = []
+    for ts, u in items:
+        if u in seen: continue
+        seen.add(u); uniq.append((ts, u))
+    uniq.sort(key=lambda x: -x[0])              # 发布时间倒序（最新在前）
+    return [u for _, u in uniq[:PROFILE_MAX]]
 
 
 def parse_xhs_profile(url: str) -> List[str]:
@@ -1815,27 +2749,106 @@ def parse_douyin_profile(url: str) -> List[str]:
 
 
 
+X_COOKIE_FILE = os.path.expanduser("~/.hermes/workspace/x_cookie.txt")
+X_BEARER = ("AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs"
+            "%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA")
+
+
+def _x_cookie_header() -> str:
+    """读 X 登录 cookie（Netscape cookies.txt 或单行 Cookie 头）→ Cookie 头字符串"""
+    try:
+        lines = open(X_COOKIE_FILE, encoding="utf-8").read().splitlines()
+    except Exception:
+        return ""
+    if any("\t" in l for l in lines):
+        parts = []
+        for l in lines:
+            l = l.strip()
+            if not l or l.startswith("#"):
+                continue
+            f = l.split("\t")
+            if len(f) >= 7 and f[6]:
+                parts.append(f"{f[5]}={f[6]}")
+        return "; ".join(parts)
+    return lines[0].strip() if lines else ""
+
+
 def parse_x_profile(url: str) -> List[str]:
-    """X/Twitter 主页 → 最新 N 条推文 URL。
-    fxtwitter 不支持主页。用 nitter 实例或 RSS 兜底。"""
-    m = re.search(r"x\.com/([\w]+)/?$", url) or re.search(r"twitter\.com/([\w]+)/?$", url)
+    """X/Twitter 主页 → 最新 PROFILE_MAX 条（带媒体）推文 URL。
+    用登录 cookie 调 X 内部 GraphQL：UserByScreenName（取 user_id）+ UserMedia。"""
+    u = (url or "").strip().split("#", 1)[0].split("?", 1)[0]
+    m = re.search(r"(?:x|twitter)\.com/([A-Za-z0-9_]{1,30})/?$", u)
     if not m:
         raise RuntimeError("X 主页格式错（需 /username）")
     username = m.group(1)
-    # 尝试 fxtwitter 的用户 timeline（实验性）
-    api = f"https://api.fxtwitter.com/{username}"
-    try:
-        resp = _OPENER.open(urllib.request.Request(api, headers={"User-Agent": UA_D}), timeout=20)
-        d = json.loads(resp.read().decode("utf-8", "ignore"))
-        # fxtwitter 用户 API 返回最近推文（如果有）
-        tweets = d.get("tweets") or []
-        urls = [f"https://x.com/{username}/status/{t.get('id')}" for t in tweets if t.get("id")]
-        if urls:
-            return urls[:PROFILE_MAX]
-    except Exception:
-        pass
-    raise RuntimeError("X 主页解析失败（fxtwitter 不支持用户 timeline，建议用单条链接）")
+    ck = _x_cookie_header()
+    if not ck:
+        raise RuntimeError("缺少 X 登录 cookie（~/.hermes/workspace/x_cookie.txt）")
+    ct0 = ""
+    for part in ck.split(";"):
+        if part.strip().startswith("ct0="):
+            ct0 = part.strip().split("=", 1)[1]
+            break
+    if not ct0:
+        raise RuntimeError("X cookie 缺少 ct0（登录态不完整）")
+    headers = {
+        "authorization": "Bearer " + X_BEARER,
+        "x-csrf-token": ct0,
+        "x-twitter-active-user": "yes",
+        "x-twitter-auth-type": "OAuth2Session",
+        "x-twitter-client-language": "en",
+        "user-agent": UA_D,
+        "cookie": ck,
+        "accept": "*/*",
+    }
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": PROXY_URL, "https": PROXY_URL}))
 
+    def _get(path: str):
+        try:
+            with opener.open(urllib.request.Request("https://x.com" + path, headers=headers),
+                             timeout=25) as r:
+                return json.loads(r.read().decode("utf-8", "ignore"))
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"X GraphQL HTTP {e.code}（cookie 可能失效或触发风控）")
+
+    v1 = urllib.parse.quote(json.dumps({"screen_name": username, "withGrokTranslatedBio": False}))
+    d1 = _get("/i/api/graphql/AMIBMjtxEEATh4z8V9GtRg/UserByScreenName?variables=" + v1)
+    user = ((d1.get("data") or {}).get("user") or {}).get("result") or {}
+    uid = user.get("rest_id")
+    if not uid:
+        raise RuntimeError("X 主页解析失败（用户不存在或 cookie 失效）")
+
+    v2 = urllib.parse.quote(json.dumps({
+        "userId": uid, "count": max(20, PROFILE_MAX),
+        "includePromotedContent": False, "withClientEventToken": False,
+        "withBirdwatchNotes": False, "withVoice": True, "withV2Timeline": True,
+    }))
+    d2 = _get("/i/api/graphql/jCRhbOzdgOHp6u9H4g2tEg/UserMedia?variables=" + v2)
+
+    ids = []
+
+    def _walk(o):
+        if isinstance(o, dict):
+            if o.get("__typename") == "Tweet" and o.get("rest_id"):
+                ids.append(str(o["rest_id"]))
+            for v in o.values():
+                _walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                _walk(v)
+
+    _walk(d2.get("data") or {})
+    out = []
+    seen = set()
+    for i in ids:
+        if i in seen:
+            continue
+        seen.add(i)
+        out.append(f"https://x.com/{username}/status/{i}")
+    if not out:
+        raise RuntimeError("X 主页没有带媒体的推文（或 cookie 失效）")
+    return out[:PROFILE_MAX]
 
 # 主页解析分发
 PROFILE_PARSERS = {
@@ -1989,6 +3002,951 @@ def bump_scan_counter():
     return
 
 
+import errno
+import http.client
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+from collections import namedtuple
+
+MAX_AUTO_RETRIES = 2
+
+FAIL_TRANSIENT_TIMEOUT = "transient_timeout"
+FAIL_TRANSIENT_DISCONNECT = "transient_disconnect"
+FAIL_TRANSIENT_5XX = "transient_5xx"
+FAIL_DIR_CONFLICT = "dir_conflict"
+FAIL_IDENTITY_UNKNOWN = "identity_unknown"
+FAIL_MEDIA_MISSING = "media_missing_or_unverified"
+FAIL_PERMISSION_DISK = "permission_or_disk"
+FAIL_LOGIN_RISK = "login_or_risk"
+FAIL_POST_DOWNLOAD = "post_download_landed"
+FAIL_POST_INGEST = "post_ingest"
+FAIL_XHS_COOLDOWN = "xhs_cooldown"
+FAIL_XHS_FATAL = "xhs_fatal"
+FAIL_UNKNOWN = "unknown"
+
+FailureDecision = namedtuple(
+    "FailureDecision",
+    ("category", "retryable", "failed_message", "http_status"),
+)
+
+_FS_CONFLICT_ERRNOS = frozenset(
+    err for err in (
+        getattr(errno, "EEXIST", None),
+        getattr(errno, "ENOTEMPTY", None),
+    )
+    if err is not None
+)
+
+_FS_PERMISSION_DISK_ERRNOS = frozenset(
+    err for err in (
+        getattr(errno, "EACCES", None),
+        getattr(errno, "EPERM", None),
+        getattr(errno, "EROFS", None),
+        getattr(errno, "ENOSPC", None),
+        getattr(errno, "EDQUOT", None),
+        getattr(errno, "EIO", None),
+        getattr(errno, "EFBIG", None),
+        getattr(errno, "ENAMETOOLONG", None),
+        getattr(errno, "EMFILE", None),
+        getattr(errno, "ENFILE", None),
+    )
+    if err is not None
+)
+
+_TRANSIENT_TIMEOUT_ERRNOS = frozenset(
+    err for err in (getattr(errno, "ETIMEDOUT", None),)
+    if err is not None
+)
+
+_TRANSIENT_DISCONNECT_ERRNOS = frozenset(
+    err for err in (
+        getattr(errno, "ECONNRESET", None),
+        getattr(errno, "ECONNABORTED", None),
+        getattr(errno, "EPIPE", None),
+        getattr(errno, "ECONNREFUSED", None),
+        getattr(errno, "ENETRESET", None),
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "ESHUTDOWN", None),
+        getattr(socket, "EAI_AGAIN", None),
+    )
+    if err is not None
+)
+
+_RE_FULL_URL = re.compile(
+    r"(?i)\b(?:https?|wss?|ftp|socks[45]h?)://[^\s'\"<>\]\)）}，。；,;]+"
+)
+_RE_PROTO_REL_URL = re.compile(
+    r"(?<![:\w])//[\w.-]+\.[a-zA-Z]{2,}(?::\d+)?(?:/[^\s'\"<>\]\)）}，。；,;]*)?"
+)
+_RE_BARE_DOMAIN_URL = re.compile(
+    r"(?i)\b(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
+    r"\.(?:com|cn|net|org|io|co|me|tv|cc|app|xyz|top|live|gg|link)"
+    r"(?::\d+)?(?:/[^\s'\"<>\]\)）}，。；,;]*)?"
+)
+_RE_IP_PORT_PATH = re.compile(
+    r"\b\d{1,3}(?:\.\d{1,3}){3}:\d+(?:/[^\s'\"<>\]\)）}，。；,;]*)?"
+)
+_RE_AUTH_HEADER = re.compile(
+    r"(?i)['\"]?(?:proxy-)?authorization['\"]?\s*[:=]\s*"
+    r"['\"]?(?:(?:bearer|basic|token|digest)\s+)?[^\s,;'\"\]\)\}]+['\"]?"
+)
+_RE_COOKIE_HEADER = re.compile(
+    r"(?i)['\"]?(?:set-)?cookies?['\"]?\s*[:=]\s*"
+    r"(?:'[^']*'|\"[^\"]*\"|[^\r\n\"'\[\]\)\}]+)"
+)
+_RE_SECRET_KV = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])['\"]?"
+    r"(?:sessionid|session_id|web_session|xsec_token|xsec_source|"
+    r"csrftoken|csrf_token|csrf|xsrf[-_]?token|auth_token|ct0|"
+    r"ds_user_id|ttwid|mstoken|s_v_web_id|passport_csrf_token|"
+    r"access_token|refresh_token|id_token|api[-_]?key|"
+    r"secret(?:_key)?|app[-_]?secret|client[-_]?secret|"
+    r"password|passwd|pwd|token|sig|signature|sign|credential|auth)"
+    r"['\"]?\s*[:=]\s*(?:'[^']*'|\"[^\"]*\"|[^\s&;,\"'\]\)\}]+)"
+)
+_RE_WEIBO_SUB = re.compile(
+    r"(?<![A-Za-z0-9_])['\"]?SUBP?['\"]?\s*[:=]\s*"
+    r"(?:'[^']*'|\"[^\"]*\"|[^\s&;,\"'\]\)\}]+)"
+)
+_RE_BEARER_BASIC = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}"
+)
+_RE_JWT = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{4,})?"
+)
+_RE_API_KEY_PREFIX = re.compile(
+    r"\b(?:sk|pk|ghp|gho|xoxb|xoxp)-[A-Za-z0-9_-]{8,}\b"
+)
+_RE_USERINFO = re.compile(
+    r"\b[A-Za-z0-9._%+-]+:[^\s@/'\"]+@[A-Za-z0-9._-]+"
+)
+_RE_QUERY_STRING = re.compile(
+    r"\?[A-Za-z0-9_.-]+=[^\s'\"<>\]\)\}]+(?:&[A-Za-z0-9_.-]+=[^\s'\"<>\]\)\}]+)*"
+)
+_RE_WHITESPACE = re.compile(r"\s+")
+
+_RE_HTTP_STATUS_LIST = (
+    re.compile(
+        r"(?i)\bhttp(?:/\d(?:\.\d)?)?\s*(?:error|status|code)?\s*[:=]?\s*([45]\d{2})\b"
+    ),
+    re.compile(
+        r"(?i)(?:\b(?:http_status|status_code|status)\b|状态码|返回码|响应码)\s*[:=：]?\s*([45]\d{2})\b"
+    ),
+    re.compile(r"(?:接口|服务端|服务器)\s*(?:返回|报错|错误)?\s*([45]\d{2})\b"),
+    re.compile(
+        r"(?i)\b(400\s+bad\s+request|401\s+unauthorized|403\s+forbidden|"
+        r"404\s+not\s+found|407\s+proxy\s+authentication|"
+        r"410\s+gone|429\s+too\s+many\s+requests|"
+        r"500\s+internal\s+server\s+error|502\s+bad\s+gateway|"
+        r"503\s+service\s+unavailable|504\s+gateway\s+time[\s-]?out|"
+        r"[45]\d{2}\s+(?:client|server)\s+error)\b"
+    ),
+)
+
+_DIR_CONFLICT_KEYWORDS = (
+    "旧目录",
+    "目录冲突",
+    "目录已存在",
+    "目标目录已存在",
+    "同名目录",
+    "文件夹已存在",
+    "已有旧目录",
+    "目录非空",
+    "保存目录已存在",
+    "输出目录冲突",
+    "directory already exists",
+    "dir already exists",
+    "dir conflict",
+    "directory conflict",
+    "folder already exists",
+    "target directory exists",
+    "destination already exists",
+    "directory not empty",
+)
+
+_IDENTITY_UNKNOWN_KEYWORDS = (
+    "身份不明",
+    "身份无法识别",
+    "无法确认身份",
+    "无法识别身份",
+    "作者不明",
+    "作者身份不明",
+    "作者信息缺失",
+    "无法识别作者",
+    "无法解析作者",
+    "未获取到作者",
+    "归属不明",
+    "无法确定归属",
+    "作者id缺失",
+    "uid缺失",
+    "sec_uid缺失",
+    "作品id缺失",
+    "笔记id缺失",
+    "无法识别作品id",
+    "无法识别帖子id",
+    "unknown identity",
+    "identity unknown",
+    "cannot resolve identity",
+    "cannot identify author",
+    "unknown author",
+    "unidentified author",
+    "missing author",
+    "missing uid",
+    "missing user id",
+    "ambiguous identity",
+)
+
+_MEDIA_MISSING_KEYWORDS = (
+    "图片缺失",
+    "缺图",
+    "少图",
+    "无图片",
+    "未获取到图片",
+    "未找到图片",
+    "图片不完整",
+    "图片下载不完整",
+    "图片数量不足",
+    "图片数量不匹配",
+    "原图缺失",
+    "封面缺失",
+    "媒体缺失",
+    "素材缺失",
+    "无有效图片",
+    "未解析到图片",
+    "来源无法核实",
+    "无法核实来源",
+    "来源未核实",
+    "来源不明",
+    "来源不可信",
+    "来源校验失败",
+    "无法验证来源",
+    "来源不匹配",
+    "溯源失败",
+    "出处无法核实",
+    "无法确认来源",
+    "missing image",
+    "image missing",
+    "images missing",
+    "no images found",
+    "no image found",
+    "incomplete images",
+    "missing media",
+    "source unverifiable",
+    "unverified source",
+    "cannot verify source",
+    "unable to verify source",
+    "source verification failed",
+    "source mismatch",
+    "unverifiable origin",
+)
+
+_PERMISSION_DISK_KEYWORDS = (
+    "permission denied",
+    "operation not permitted",
+    "read-only file system",
+    "readonly file system",
+    "no space left on device",
+    "no space left",
+    "disk full",
+    "not enough space",
+    "disk quota exceeded",
+    "input/output error",
+    "权限不足",
+    "无写入权限",
+    "没有写入权限",
+    "无权限写入",
+    "目录权限",
+    "只读文件系统",
+    "不可写",
+    "磁盘空间不足",
+    "磁盘已满",
+    "空间不足",
+    "存储空间不足",
+    "磁盘错误",
+    "磁盘读写",
+    "写入磁盘失败",
+    "配额已满",
+)
+
+_PERMISSION_NON_HTTP_KEYWORDS = (
+    "access is denied",
+    "拒绝访问",
+    "无权限",
+)
+
+_LOGIN_RISK_KEYWORDS = (
+    "需要登录",
+    "请登录",
+    "未登录",
+    "登录失效",
+    "登录过期",
+    "重新登录",
+    "登陆失效",
+    "登陆过期",
+    "扫码登录",
+    "会话过期",
+    "鉴权失败",
+    "认证失败",
+    "缺少cookie",
+    "缺cookie",
+    "无cookie",
+    "cookie失效",
+    "cookie过期",
+    "cookie无效",
+    "风控",
+    "人机验证",
+    "滑块验证",
+    "滑块",
+    "验证码",
+    "安全验证",
+    "异常访问",
+    "访问受限",
+    "频控",
+    "限流",
+    "请求过于频繁",
+    "账号受限",
+    "账号异常",
+    "封禁",
+    "反爬",
+    "拦截",
+    "not logged in",
+    "logged out",
+    "login required",
+    "please login",
+    "sign in required",
+    "authentication failed",
+    "auth required",
+    "unauthorized",
+    "forbidden",
+    "proxy authentication required",
+    "cookie expired",
+    "missing cookie",
+    "no cookie",
+    "invalid cookie",
+    "session expired",
+    "token expired",
+    "invalid token",
+    "invalid credential",
+    "captcha",
+    "verify you are human",
+    "human verification",
+    "risk control",
+    "risk blocked",
+    "anti-bot",
+    "antibot",
+    "waf",
+    "challenge required",
+    "checkpoint",
+    "rate limit",
+    "rate-limit",
+    "too many requests",
+    "account suspended",
+)
+
+_LANDED_OUTPUT_ATTRS = (
+    "has_landed_output",
+    "landed",
+    "partial_files",
+    "saved_path",
+    "output_path",
+    "landed_path",
+)
+
+_LANDED_OUTPUT_KEYWORDS = (
+    "已有落盘",
+    "已落盘",
+    "落盘后",
+    "部分已落盘",
+    "已写入磁盘",
+    "已保存部分文件",
+    "部分文件已下载",
+    "部分文件已写入",
+    "开始入库",
+    "入库失败",
+    "入库异常",
+    "already saved",
+    "files already written",
+    "partially downloaded",
+    "partial files written",
+    "ingest failed",
+    "ingest error",
+)
+
+_SSL_CERT_ERROR_KEYWORDS = (
+    "certificate verify failed",
+    "sslcertverificationerror",
+    "self signed certificate",
+    "self-signed certificate",
+    "certificate has expired",
+    "hostname mismatch",
+    "wrong version number",
+)
+
+_LOCAL_LOCK_TIMEOUT_KEYWORDS = (
+    "文件锁超时",
+    "队列文件锁",
+    "database is locked",
+    "lock timeout",
+    "acquire lock",
+)
+
+_TRANSIENT_TIMEOUT_CLASS_NAMES = frozenset(
+    (
+        "ReadTimeout",
+        "ConnectTimeout",
+        "ReadTimeoutError",
+        "ConnectTimeoutError",
+        "TimeoutException",
+        "PoolTimeout",
+        "WriteTimeout",
+        "ServerTimeoutError",
+        "Timeout",
+    )
+)
+
+_TRANSIENT_TIMEOUT_KEYWORDS = (
+    "read timed out",
+    "connect timed out",
+    "connection timed out",
+    "socket timeout",
+    "socket timed out",
+    "network timeout",
+    "request timed out",
+    "request timeout",
+    "http timeout",
+    "operation timed out",
+    "handshake operation timed out",
+    "the read operation timed out",
+    "etimedout",
+    "curl: (28)",
+    "网络超时",
+    "连接超时",
+    "请求超时",
+    "读取超时",
+    "响应超时",
+    "下载超时",
+    "网关超时",
+)
+
+_TRANSIENT_DISCONNECT_CLASS_NAMES = frozenset(
+    (
+        "RemoteDisconnected",
+        "IncompleteRead",
+        "RemoteProtocolError",
+        "ServerDisconnectedError",
+        "ClientConnectorError",
+        "ClientPayloadError",
+        "ChunkedEncodingError",
+        "ProtocolError",
+        "ConnectError",
+        "ReadError",
+        "WriteError",
+        "NewConnectionError",
+        "ConnectionResetError",
+        "ConnectionAbortedError",
+        "BrokenPipeError",
+        "ConnectionRefusedError",
+        "SSLEOFError",
+    )
+)
+
+_TRANSIENT_DISCONNECT_KEYWORDS = (
+    "connection reset",
+    "connection aborted",
+    "connection broken",
+    "connection closed",
+    "connection dropped",
+    "connection refused",
+    "connection prematurely closed",
+    "remote end closed connection",
+    "remotedisconnected",
+    "incomplete read",
+    "incompleteread",
+    "broken pipe",
+    "unexpected eof",
+    "eof occurred in violation of protocol",
+    "server disconnected",
+    "network is unreachable",
+    "host is unreachable",
+    "temporary failure in name resolution",
+    "chunkedencodingerror",
+    "econnreset",
+    "econnaborted",
+    "econnrefused",
+    "curl: (52)",
+    "curl: (56)",
+    "curl: (18)",
+    "curl: (7)",
+    "连接重置",
+    "连接被重置",
+    "连接断开",
+    "网络断开",
+    "网络断连",
+    "断连",
+    "连接中断",
+    "网络中断",
+    "远程主机强迫关闭",
+    "对端关闭",
+    "远端关闭",
+    "连接意外关闭",
+    "连接被关闭",
+    "服务器断开",
+    "网络连接失败",
+    "临时断连",
+)
+
+
+def _get_retries(item):
+    raw = item.get("retries")
+    if raw is None:
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _platform_label(url):
+    u = (url or "").lower()
+    if "douyin" in u or "iesdouyin" in u:
+        return "抖音"
+    if "xhslink" in u or "xiaohongshu" in u:
+        return "小红书"
+    if "x.com" in u or "twitter.com" in u:
+        return "X"
+    if "weibo.com" in u or "m.weibo.cn" in u or "t.cn" in u:
+        return "微博"
+    if "tiktok.com" in u:
+        return "TikTok"
+    if "instagram.com" in u:
+        return "Instagram"
+    return "未知平台"
+
+
+def _safe_task_ref(item, url):
+    label = _platform_label(url)
+    item_id = item.get("id")
+    if item_id is not None:
+        return f"{label}任务#{item_id}"
+    return f"{label}任务"
+
+
+def _strip_urls(text):
+    if not text:
+        return ""
+    out = _RE_FULL_URL.sub("[已脱敏链接]", text)
+    out = _RE_PROTO_REL_URL.sub("[已脱敏链接]", out)
+    out = _RE_BARE_DOMAIN_URL.sub("[已脱敏链接]", out)
+    out = _RE_IP_PORT_PATH.sub("[已脱敏链接]", out)
+    return out
+
+
+def _sanitize_error_text(err, max_len=160):
+    text = str(err) if err is not None else ""
+    if not text:
+        return ""
+    out = _strip_urls(text)
+    out = _RE_AUTH_HEADER.sub("[已脱敏凭据]", out)
+    out = _RE_COOKIE_HEADER.sub("[已脱敏凭据]", out)
+    out = _RE_SECRET_KV.sub("[已脱敏凭据]", out)
+    out = _RE_WEIBO_SUB.sub("[已脱敏凭据]", out)
+    out = _RE_BEARER_BASIC.sub("[已脱敏凭据]", out)
+    out = _RE_JWT.sub("[已脱敏凭据]", out)
+    out = _RE_API_KEY_PREFIX.sub("[已脱敏凭据]", out)
+    out = _RE_USERINFO.sub("[已脱敏凭据]", out)
+    out = _RE_QUERY_STRING.sub("[已脱敏参数]", out)
+    out = _RE_WHITESPACE.sub(" ", out).strip()
+    if max_len and len(out) > max_len:
+        return out[:max_len]
+    return out
+
+
+def _iter_exception_chain(exc, limit=16):
+    chain = []
+    seen = set()
+    queue = [exc]
+    while queue and len(chain) < limit:
+        cur = queue.pop(0)
+        if not isinstance(cur, BaseException) or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        chain.append(cur)
+        for attr in ("__cause__", "__context__", "reason"):
+            nxt = getattr(cur, attr, None)
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                queue.append(nxt)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException) and id(arg) not in seen:
+                queue.append(arg)
+    return chain
+
+
+def _mro_class_names(exc):
+    return {cls.__name__ for cls in type(exc).__mro__}
+
+
+def _extract_errnos(chain):
+    errnos = set()
+    for e in chain:
+        if isinstance(e, OSError):
+            val = getattr(e, "errno", None)
+            if isinstance(val, int) and not isinstance(val, bool):
+                errnos.add(val)
+    return errnos
+
+
+def _valid_http_code(val):
+    return isinstance(val, int) and not isinstance(val, bool) and 100 <= val <= 599
+
+
+def _extract_http_status(chain, clean_text):
+    for e in chain:
+        resp = getattr(e, "response", None)
+        if resp is not None:
+            for attr in ("status_code", "status"):
+                code = getattr(resp, attr, None)
+                if _valid_http_code(code):
+                    return code
+        for attr in ("http_status", "status_code"):
+            code = getattr(e, attr, None)
+            if _valid_http_code(code):
+                return code
+        if isinstance(e, urllib.error.HTTPError) and _valid_http_code(getattr(e, "code", None)):
+            return e.code
+        cls_name = type(e).__name__.lower()
+        if "http" in cls_name or "response" in cls_name:
+            for attr in ("status", "code"):
+                code = getattr(e, attr, None)
+                if _valid_http_code(code):
+                    return code
+    matched = []
+    for pat in _RE_HTTP_STATUS_LIST:
+        for m in pat.finditer(clean_text):
+            try:
+                code = int(m.group(1)[:3])
+            except (TypeError, ValueError):
+                continue
+            if 400 <= code <= 599:
+                matched.append(code)
+    for code in matched:
+        if code in (401, 403, 407, 429):
+            return code
+    if matched:
+        return matched[0]
+    return None
+
+
+def _exception_has_landed_attr(chain):
+    for e in chain:
+        for attr in _LANDED_OUTPUT_ATTRS:
+            if getattr(e, attr, None):
+                return True
+    return False
+
+
+def _exception_indicates_landed_output(chain, lower_text):
+    if _exception_has_landed_attr(chain):
+        return True
+    return any(kw in lower_text for kw in _LANDED_OUTPUT_KEYWORDS)
+
+
+def _is_dir_conflict(chain, errnos, lower_text):
+    if any(isinstance(e, FileExistsError) for e in chain):
+        return True
+    if errnos & _FS_CONFLICT_ERRNOS:
+        return True
+    return any(kw in lower_text for kw in _DIR_CONFLICT_KEYWORDS)
+
+
+def _is_identity_unknown(class_names, lower_text):
+    for name in class_names:
+        lname = name.lower()
+        if "identityunknown" in lname or "unknownidentity" in lname or "authorunknown" in lname or "unknownauthor" in lname:
+            return True
+    return any(kw in lower_text for kw in _IDENTITY_UNKNOWN_KEYWORDS)
+
+
+def _is_media_missing_or_unverified(class_names, lower_text):
+    for name in class_names:
+        lname = name.lower()
+        if "missingimage" in lname or "imagemissing" in lname or "unverifiedsource" in lname or "sourceverify" in lname:
+            return True
+    return any(kw in lower_text for kw in _MEDIA_MISSING_KEYWORDS)
+
+
+def _is_permission_or_disk(chain, errnos, lower_text, http_status):
+    if any(isinstance(e, PermissionError) for e in chain):
+        return True
+    if errnos & _FS_PERMISSION_DISK_ERRNOS:
+        return True
+    if any(kw in lower_text for kw in _PERMISSION_DISK_KEYWORDS):
+        return True
+    if http_status not in (401, 403, 407, 429):
+        if any(kw in lower_text for kw in _PERMISSION_NON_HTTP_KEYWORDS):
+            return True
+    return False
+
+
+def _is_login_or_risk(chain, class_names, lower_text, http_status, ig_no_cookie_cls):
+    if ig_no_cookie_cls is not None and any(isinstance(e, ig_no_cookie_cls) for e in chain):
+        return True
+    if "IGNoCookie" in class_names:
+        return True
+    if http_status in (401, 403, 407, 429):
+        return True
+    return any(kw in lower_text for kw in _LOGIN_RISK_KEYWORDS)
+
+
+def _classify_transient_network(chain, class_names, errnos, lower_text, http_status):
+    if http_status is not None and 400 <= http_status < 500:
+        return None
+    if (
+        any(isinstance(e, ssl.SSLCertVerificationError) for e in chain)
+        or "SSLCertVerificationError" in class_names
+        or any(kw in lower_text for kw in _SSL_CERT_ERROR_KEYWORDS)
+    ):
+        return None
+    if any(kw in lower_text for kw in _LOCAL_LOCK_TIMEOUT_KEYWORDS):
+        return None
+
+    if http_status is not None and 500 <= http_status <= 599:
+        return FailureDecision(FAIL_TRANSIENT_5XX, True, "", http_status)
+
+    if (
+        any(isinstance(e, (TimeoutError, socket.timeout)) for e in chain)
+        or bool(errnos & _TRANSIENT_TIMEOUT_ERRNOS)
+        or bool(class_names & _TRANSIENT_TIMEOUT_CLASS_NAMES)
+        or any(kw in lower_text for kw in _TRANSIENT_TIMEOUT_KEYWORDS)
+    ):
+        return FailureDecision(FAIL_TRANSIENT_TIMEOUT, True, "", http_status)
+
+    has_conn_class = (
+        "ConnectionError" in class_names
+        and ("SSLError" not in class_names or "SSLEOFError" in class_names or "eof" in lower_text)
+    )
+    if (
+        any(
+            isinstance(
+                e,
+                (
+                    ConnectionError,
+                    http.client.RemoteDisconnected,
+                    http.client.IncompleteRead,
+                    http.client.BadStatusLine,
+                    http.client.CannotSendRequest,
+                    http.client.ResponseNotReady,
+                    ssl.SSLEOFError,
+                ),
+            )
+            for e in chain
+        )
+        or bool(errnos & _TRANSIENT_DISCONNECT_ERRNOS)
+        or bool(class_names & _TRANSIENT_DISCONNECT_CLASS_NAMES)
+        or has_conn_class
+        or any(kw in lower_text for kw in _TRANSIENT_DISCONNECT_KEYWORDS)
+    ):
+        return FailureDecision(FAIL_TRANSIENT_DISCONNECT, True, "", http_status)
+
+    return None
+
+
+def classify_failure(
+    exc,
+    stage="download",
+    landed_path=None,
+    ig_no_cookie_cls=None,
+    xhs_fatal_cls=None,
+):
+    """对异常做失败分类：仅明确临时网络超时/断连/5xx在落盘入库前可自动重试。"""
+    chain = _iter_exception_chain(exc)
+    raw_text = " | ".join(str(e) for e in chain if str(e))
+    clean_text = _strip_urls(raw_text)
+    lower_text = clean_text.lower()
+    errnos = _extract_errnos(chain)
+    http_status = _extract_http_status(chain, clean_text)
+    class_names = set()
+    for e in chain:
+        class_names.update(_mro_class_names(e))
+
+    if stage in ("ingest", "post_ingest"):
+        if _is_permission_or_disk(chain, errnos, lower_text, http_status):
+            msg = "已进入入库阶段遇到权限或磁盘异常，已停止自动重下；下一步：请检查目录写权限与磁盘空间，核对落盘与库内记录后再处理"
+        else:
+            msg = "已进入入库阶段发生异常，已停止自动重下；下一步：请核对落盘目录与库内记录后再处理"
+        return FailureDecision(FAIL_POST_INGEST, False, msg, http_status)
+
+    if stage == "post_download" or bool(landed_path) or _exception_has_landed_attr(chain):
+        if _is_permission_or_disk(chain, errnos, lower_text, http_status):
+            msg = "已有落盘结果后遇到权限或磁盘异常，已停止自动重下；下一步：请检查目录写权限与磁盘空间，核对落盘文件后再手动重试"
+        else:
+            msg = "已有落盘结果后发生异常，已停止自动重下；下一步：请检查已落盘文件与目录状态后再手动重试"
+        return FailureDecision(FAIL_POST_DOWNLOAD, False, msg, http_status)
+
+    if _is_dir_conflict(chain, errnos, lower_text):
+        return FailureDecision(
+            FAIL_DIR_CONFLICT,
+            False,
+            "旧目录冲突，已停止自动重下；下一步：请检查并清理或重命名旧目录后再手动重试",
+            http_status,
+        )
+
+    if _is_identity_unknown(class_names, lower_text):
+        return FailureDecision(
+            FAIL_IDENTITY_UNKNOWN,
+            False,
+            "作者或内容身份不明，已停止自动重下；下一步：请核对原链接与作者信息后再手动重试",
+            http_status,
+        )
+
+    if _is_media_missing_or_unverified(class_names, lower_text):
+        return FailureDecision(
+            FAIL_MEDIA_MISSING,
+            False,
+            "图片缺失或来源无法核实，已停止自动重下；下一步：请核实原帖图片完整且来源有效后再手动重试",
+            http_status,
+        )
+
+    if _is_permission_or_disk(chain, errnos, lower_text, http_status):
+        return FailureDecision(
+            FAIL_PERMISSION_DISK,
+            False,
+            "本地权限或磁盘异常，已停止自动重下；下一步：请检查目录写权限与磁盘空间后再手动重试",
+            http_status,
+        )
+
+    if _is_login_or_risk(chain, class_names, lower_text, http_status, ig_no_cookie_cls):
+        is_ig_no_cookie = (
+            (ig_no_cookie_cls is not None and any(isinstance(e, ig_no_cookie_cls) for e in chain))
+            or "IGNoCookie" in class_names
+        )
+        if is_ig_no_cookie:
+            msg = "缺少Instagram登录凭据，已停止自动重下；下一步：请配置有效Cookie后再手动重试"
+        else:
+            msg = "登录态失效或触发平台风控，已停止自动重下；下一步：请更新平台登录态/Cookie或完成验证后再手动重试"
+        return FailureDecision(FAIL_LOGIN_RISK, False, msg, http_status)
+
+    if _exception_indicates_landed_output(chain, lower_text):
+        return FailureDecision(
+            FAIL_POST_DOWNLOAD,
+            False,
+            "已有落盘结果后发生异常，已停止自动重下；下一步：请检查已落盘文件与目录状态后再手动重试",
+            http_status,
+        )
+
+    if xhs_fatal_cls is not None and any(isinstance(e, xhs_fatal_cls) for e in chain):
+        return FailureDecision(
+            FAIL_XHS_FATAL,
+            False,
+            "小红书确定性失败，已停止自动重下；下一步：请确认原帖有效且登录态正常后再手动重试",
+            http_status,
+        )
+
+    transient = _classify_transient_network(chain, class_names, errnos, lower_text, http_status)
+    if transient is not None:
+        return transient
+
+    _detail = re.sub(r"\s+", " ", clean_text or "").strip()[:70]
+    _msg = ("下载失败：" + _detail) if _detail else "发生未知异常，已停止自动重下；下一步：请查看脱敏日志定位原因后再手动重试"
+    return FailureDecision(
+        FAIL_UNKNOWN,
+        False,
+        _msg,
+        http_status,
+    )
+
+
+def _format_retry_message(decision, next_retries, max_retries):
+    if decision.category == FAIL_TRANSIENT_5XX:
+        if decision.http_status:
+            return f"远端服务临时异常(HTTP {decision.http_status})，自动重试中({next_retries}/{max_retries})"
+        return f"远端服务5xx临时异常，自动重试中({next_retries}/{max_retries})"
+    if decision.category == FAIL_TRANSIENT_DISCONNECT:
+        return f"临时网络断连，自动重试中({next_retries}/{max_retries})"
+    return f"临时网络超时，自动重试中({next_retries}/{max_retries})"
+
+
+def _format_exhausted_message(decision, retries):
+    if decision.category == FAIL_TRANSIENT_5XX:
+        if decision.http_status:
+            return (
+                f"远端服务临时异常(HTTP {decision.http_status}，已重试{retries}次)，"
+                "已停止自动重试；下一步：请待目标站点恢复后再手动重试"
+            )
+        return f"远端服务5xx临时异常(已重试{retries}次)，已停止自动重试；下一步：请待目标站点恢复后再手动重试"
+    if decision.category == FAIL_TRANSIENT_DISCONNECT:
+        return f"临时网络断连(已重试{retries}次)，已停止自动重试；下一步：请检查网络连接后再手动重试"
+    return f"临时网络超时(已重试{retries}次)，已停止自动重试；下一步：请检查网络或代理后再手动重试"
+
+
+def _handle_xhs_cooldown(item, url, exc):
+    _xhs_trip_cooldown()
+    item["retries"] = _get_retries(item)
+    item["status"] = "pending"
+    item["message"] = "小红书风控冷却30分钟，冷却后自动重试；若持续触发请检查登录态"
+    log.warning(
+        f"小红书风控冷却 [{_safe_task_ref(item, url)}]: {_sanitize_error_text(exc)}"
+    )
+
+
+def _apply_failure(
+    item,
+    url,
+    exc,
+    stage="download",
+    landed_path=None,
+    ig_no_cookie_cls=None,
+    xhs_fatal_cls=None,
+):
+    decision = classify_failure(
+        exc,
+        stage=stage,
+        landed_path=landed_path,
+        ig_no_cookie_cls=ig_no_cookie_cls,
+        xhs_fatal_cls=xhs_fatal_cls,
+    )
+    retries = _get_retries(item)
+    safe_ref = _safe_task_ref(item, url)
+    safe_err = _sanitize_error_text(exc)
+    is_xhs_fatal = xhs_fatal_cls is not None and isinstance(exc, xhs_fatal_cls)
+
+    # 限制在现有重试次数上限(MAX_AUTO_RETRIES=2)内，仅临时网络超时/断连/5xx自动重试
+    if decision.retryable and retries < MAX_AUTO_RETRIES:
+        next_retries = retries + 1
+        item["retries"] = next_retries
+        item["status"] = "pending"  # 改回 pending，下次 drain 再试
+        item["message"] = _sanitize_error_text(
+            _format_retry_message(decision, next_retries, MAX_AUTO_RETRIES),
+            max_len=150,
+        )
+        log.warning(
+            f"自动重试 [{safe_ref}] [{decision.category}] "
+            f"({next_retries}/{MAX_AUTO_RETRIES}): {safe_err}"
+        )
+        return
+
+    item["status"] = "failed"
+    item["retries"] = max(retries, MAX_AUTO_RETRIES) if is_xhs_fatal else retries
+    if decision.retryable:
+        raw_msg = _format_exhausted_message(decision, retries)
+    else:
+        raw_msg = decision.failed_message
+    msg = _sanitize_error_text(raw_msg, max_len=150)
+    item["message"] = msg
+    log.error(
+        f"处理失败 [{safe_ref}] [{decision.category}] (已重试{retries}次): {safe_err}"
+    )
+    # 失败 Bark 通知（使用脱敏标识与提示，避免泄露 URL 和凭据）
+    _notify_failure(safe_ref, msg[:100])
+
+
 def process_one(item):
     global SRC_TAG
     SRC_TAG = ""
@@ -2000,10 +3958,11 @@ def process_one(item):
 
         class IGNoCookie(RuntimeError):
             pass
-    url = item["url"].strip()
+    url = (item.get("url") or "").strip()
     if not url.startswith("http"):
         item["status"] = "failed"
-        item["message"] = "无效链接"
+        item["retries"] = _get_retries(item)
+        item["message"] = "无效链接；下一步：请核对并提交有效链接"
         return
     # 主页任务走单独流程
     if item.get("type") == "profile":
@@ -2011,27 +3970,55 @@ def process_one(item):
         return
     # 短链可能指向作者主页（不是单条视频）：展开后分流，别直接判死
     if is_short_url(url):
-        real = expand_short_url(url)
-        if is_profile_url(real):
+        try:
+            real = expand_short_url(url)
+        except XhsRiskBlocked as e:
+            if item.get("path"):
+                _apply_failure(
+                    item,
+                    url,
+                    e,
+                    stage="expand",
+                    landed_path=item.get("path"),
+                    ig_no_cookie_cls=IGNoCookie,
+                    xhs_fatal_cls=XhsFatal,
+                )
+            else:
+                _handle_xhs_cooldown(item, url, e)
+            return
+        except Exception as e:
+            _apply_failure(
+                item,
+                url,
+                e,
+                stage="expand",
+                landed_path=item.get("path") or None,
+                ig_no_cookie_cls=IGNoCookie,
+                xhs_fatal_cls=XhsFatal,
+            )
+            return
+        if real and is_profile_url(real):
             item["type"] = "profile"
             item["url"] = canonical_profile_url(real) or real
-            log.info(f"短链识别为作者主页 → 主页流程: {url} → {item['url']}")
+            log.info(f"短链识别为作者主页 → 主页流程: {_safe_task_ref(item, url)}")
             process_profile(item)
             return
     # 直接贴的主页地址（iesdouyin/share/user、xiaohongshu/user/profile 等）也走主页流程
     if item.get("type") != "profile" and (_sec_uid_of(url) or _xhs_uid_of(url)):
         item["type"] = "profile"
         item["url"] = canonical_profile_url(url)
-        log.info(f"识别为作者主页 → 主页流程: {url} → {item['url']}")
+        log.info(f"识别为作者主页 → 主页流程: {_safe_task_ref(item, url)}")
         process_profile(item)
         return
+    stage = "download"
+    landed_path = item.get("path") or None
     try:
         author = None
         avatar = None
         if "douyin" in url or "iesdouyin" in url:
             rel, title, plat, author = download_douyin(url)
         elif "xhslink" in url or "xiaohongshu" in url:
-            rel, title, plat, avatar = download_xiaohongshu(url)
+            rel, title, plat, avatar, author = download_xiaohongshu(url, include_author=True)
         elif "x.com" in url or "twitter.com" in url:
             rel, title, plat, author = download_x(url)
         elif "weibo.com" in url or "m.weibo.cn" in url or "t.cn" in url:
@@ -2039,21 +4026,80 @@ def process_one(item):
         elif "tiktok.com" in url:
             rel, title, plat, author = download_tiktok(url)
         elif "instagram.com" in url:
+            if download_instagram is None:
+                raise RuntimeError("Instagram下载模块未安装或不可用")
             rel, title, plat, author = download_instagram(url)
         else:
             item["status"] = "failed"
+            item["retries"] = _get_retries(item)
             item["message"] = "不支持的平台(支持抖音/小红书/X/微博/TikTok/Instagram)"
             return
+        if rel:
+            landed_path = rel
+            item["path"] = rel
+        if title:
+            item["title"] = title
+        stage = "post_download"
         ensure_browser_audio(rel)
+        stage = "ingest"
         ingest(rel, title, item.get("original_url") or url, plat,
                author=author or None, avatar=avatar if plat == "小红书" else None,
                src_tag=SRC_TAG)
+        # 疑似水印（小红书视频）→ 自动重下原片替换，无需人工确认
+        if plat == "小红书" and any("水印" in str(w) for w in WARN):
+            try:
+                _iid = None
+                try:
+                    from db import get_item_by_url, get_conn
+                    _it = get_item_by_url(item.get("original_url") or url)
+                    if _it:
+                        _iid = _it.get("id")
+                    if not _iid:
+                        _c = get_conn()
+                        try:
+                            _r0 = _c.execute("SELECT id FROM items WHERE local_path=? ORDER BY id DESC LIMIT 1", (rel,)).fetchone()
+                            if _r0:
+                                _iid = _r0[0]
+                        finally:
+                            _c.close()
+                except Exception:
+                    _iid = None
+                if _iid:
+                    log.info(f"疑似水印，自动重下原片 [{_safe_task_ref(item, url)}] id={_iid}")
+                    _r = subprocess.run(
+                        [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fix_watermark.py"),
+                         "--ids", str(_iid), "--apply"],
+                        capture_output=True, timeout=600)
+                    _out = (_r.stdout or b"").decode("utf-8", "ignore") + (_r.stderr or b"").decode("utf-8", "ignore")
+                    if "✅ 已替换" in _out:
+                        WARN.clear()
+                        log.info(f"自动替换原片成功 [{_safe_task_ref(item, url)}] id={_iid}")
+                    else:
+                        # 换不了就算了：保留原样、后台标记，不再在队列里反复提醒
+                        WARN.clear()
+                        try:
+                            import json as _json
+                            _gp = os.path.expanduser("~/.hermes/shiguangji-wmscan/wm_giveup.json")
+                            os.makedirs(os.path.dirname(_gp), exist_ok=True)
+                            try:
+                                _gd = _json.load(open(_gp, encoding="utf-8"))
+                            except Exception:
+                                _gd = []
+                            if _iid not in _gd:
+                                _gd.append(_iid)
+                                _json.dump(_gd, open(_gp, "w", encoding="utf-8"))
+                        except Exception:
+                            pass
+                        log.warning(f"自动替换原片未成功（保留原样，已标记） id={_iid}")
+            except Exception as _e:
+                log.warning(f"自动替换原片异常: {_sanitize_error_text(_e)}")
+        stage = "post_ingest"
         # 兜底：入库时目录可能还没写完（缩略图/原图后到），补一次封面
         try:
             subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fix_covers.py")],
                            capture_output=True, timeout=30)
         except Exception as _e:
-            log.warning(f"封面回填失败: {_e}")
+            log.warning(f"封面回填失败: {_sanitize_error_text(_e)}")
         bump_scan_counter()
         item["status"] = "done"
         item["title"] = title
@@ -2066,36 +4112,33 @@ def process_one(item):
         else:
             item["message"] = "完成"
     except XhsRiskBlocked as e:
-        _xhs_trip_cooldown()
-        item["status"] = "pending"
-        item["message"] = f"小红书风控冷却30分钟：{str(e)[:60]}"
-        log.warning(f"小红书风控冷却 [{url}]: {e}")
-    except XhsFatal as e:
-        item["status"] = "failed"
-        item["retries"] = 2
-        item["message"] = str(e)[:150]
-        log.error(f"小红书确定性失败不重试 [{url}]: {e}")
-        _notify_failure(url, str(e)[:100])
-    except IGNoCookie as e:
-        # 缺 cookie 属配置问题，重试无意义：直接 failed
-        item["status"] = "failed"
-        item["message"] = str(e)
-        log.error(f"处理失败 [{url}]: {e}")
-        _notify_failure(url, str(e)[:100])
-    except Exception as e:
-        retries = item.get("retries", 0)
-        # 自动重试：最多 2 次，间隔递增（10s, 30s 由下次 cron 触发）
-        if retries < 2:
-            item["retries"] = retries + 1
-            item["status"] = "pending"  # 改回 pending，下次 drain 再试
-            item["message"] = f"自动重试中({item['retries']}/2): {str(e)[:80]}"
-            log.warning(f"自动重试 [{url}] ({item['retries']}/2): {e}")
+        if stage in ("post_download", "ingest", "post_ingest") or landed_path:
+            _apply_failure(
+                item,
+                url,
+                e,
+                stage=stage,
+                landed_path=landed_path,
+                ig_no_cookie_cls=IGNoCookie,
+                xhs_fatal_cls=XhsFatal,
+            )
         else:
-            item["status"] = "failed"
-            item["message"] = str(e)[:150]
-            log.error(f"处理失败 [{url}] (已重试{retries}次): {e}")
-            # 失败 Bark 通知
-            _notify_failure(url, str(e)[:100])
+            _handle_xhs_cooldown(item, url, e)
+    except NoMediaSkip as e:
+        item["status"] = "done"
+        item["message"] = "无图/视频（纯文字帖），已跳过"
+        log.info(f"跳过无媒体 [{_safe_task_ref(item, url)}]: {str(e)[:60]}")
+    except Exception as e:
+        _apply_failure(
+            item,
+            url,
+            e,
+            stage=stage,
+            landed_path=landed_path,
+            ig_no_cookie_cls=IGNoCookie,
+            xhs_fatal_cls=XhsFatal,
+        )
+
 
 
 def _notify_failure(url: str, reason: str):
@@ -2105,7 +4148,7 @@ def _notify_failure(url: str, reason: str):
     try:
         import urllib.parse as up
         title = "❌ 拾光集下载失败"
-        body = f"链接: {url[:60]}\n原因: {reason}"
+        body = f"任务: {url[:60]}\n原因: {reason}"
         u = f"{BARK_URL.rstrip('/')}/{up.quote(title)}/{up.quote(body)}"
         _OPENER.open(urllib.request.Request(u), timeout=8).read()
     except Exception:
@@ -2113,11 +4156,17 @@ def _notify_failure(url: str, reason: str):
 
 
 def drain():
+    from queue_manager import (
+        cleanup_queue,
+        claim_next_pending,
+        update_item,
+        remove_items,
+        resolve_drain_gap,
+    )
     q = load_queue()
     if not q:
         return
     # 清理过期条目
-    from queue_manager import cleanup_queue, update_item, remove_items
     cleanup_queue()
     q = load_queue()
     if not q:
@@ -2128,9 +4177,15 @@ def drain():
         return "xhslink" in u or "xiaohongshu" in u
     now = time.time()
     xhs_wait = max(0.0, _xhs_cooldown_until() - now, XHS_MIN_GAP - (now - _xhs_last_ts()))
-    target = next((it for it in q if it.get("status") == "pending"
-                   and not (_is_xhs(it) and xhs_wait > 0)), None)
+    target = claim_next_pending(
+        lambda it: not (_is_xhs(it) and xhs_wait > 0)
+    )
     if not target:
+        q = load_queue()
+        if not q:
+            return
+        if any(it.get("status") == "processing" for it in q):
+            return
         if xhs_wait > 0 and any(it.get("status") == "pending" and _is_xhs(it) for it in q):
             return
         # 队列安静时，独立处理疑似水印的隔离重下/验收；不并行用户下载。
@@ -2138,10 +4193,8 @@ def drain():
             from wm_worker import run_once as _wm_tick
             _wm_tick()
         except Exception as e:
-            log.warning(f"水印重下任务异常: {e}")
+            log.warning(f"水印重下任务异常: {_sanitize_error_text(e)}")
         return
-    # 只改这一条，不再整表回写（否则会覆盖用户/主页展开刚加进来的任务）
-    update_item(target["id"], {"status": "processing"})
     if _is_xhs(target):
         try:
             with open(_xhs_state_file(".xhs_last"), "w") as f:
@@ -2154,24 +4207,90 @@ def drain():
     else:
         update_item(target["id"], {k: target.get(k) for k in (
             "status", "message", "retries", "type", "url", "title", "path")})
+    # 任务间隔（防平台风控）：子任务 pace_sec（无则按 parent_id 用 get_subtask_pace 兜底），
+    # 单条链接不等待；同时兼容全局 SGJ_TASK_GAP（取较大值）
+    try:
+        _gap = resolve_drain_gap(target)
+        if _gap > 0:
+            time.sleep(_gap)
+    except Exception:
+        pass
+
+
+def _worker_lock_path():
+    import config as _cfg
+    raw_q = getattr(_cfg, "QUEUE_LOCK", None)
+    queue_lock = os.path.abspath(raw_q) if raw_q else ""
+    raw_w = getattr(_cfg, "WORKER_LOCK", None)
+    worker_lock = os.path.abspath(raw_w) if raw_w else ""
+    if not worker_lock or (queue_lock and worker_lock == queue_lock):
+        base = queue_lock or os.path.abspath(getattr(_cfg, "QUEUE_FILE", "queue.json"))
+        worker_lock = base + ".worker"
+    return worker_lock
+
+
+def _acquire_worker_lock():
+    import errno
+    import sys
+    lock_path = _worker_lock_path()
+    parent = os.path.dirname(lock_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    lock_fd = open(lock_path, "a+", encoding="utf-8")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            lock_fd.seek(0)
+            msvcrt.locking(lock_fd.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        lock_fd.close()
+        if isinstance(e, BlockingIOError) or e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
+    try:
+        lock_fd.seek(0)
+        lock_fd.truncate()
+        lock_fd.write(f"{os.getpid()}\n")
+        lock_fd.flush()
+    except Exception:
+        pass
+    return lock_fd
+
+
+def _release_worker_lock(lock_fd):
+    if lock_fd is None:
+        return
+    import sys
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            lock_fd.seek(0)
+            msvcrt.locking(lock_fd.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    finally:
+        try:
+            lock_fd.close()
+        except Exception:
+            pass
 
 
 def main():
-    if os.path.isfile(LOCK):
-        try:
-            age = time.time() - os.path.getmtime(LOCK)
-            if age < 90:
-                return
-        except Exception:
-            pass
-    open(LOCK, "w").close()
+    lock_fd = _acquire_worker_lock()
+    if lock_fd is None:
+        return
     try:
+        from queue_manager import recover_stale_processing
+        recover_stale_processing()
         drain()
     finally:
-        try:
-            os.remove(LOCK)
-        except Exception:
-            pass
+        _release_worker_lock(lock_fd)
 
 
 if __name__ == "__main__":

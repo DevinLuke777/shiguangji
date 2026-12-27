@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>拾光集 · 小尺寸</title>
+  <path d="M92 24 H52 A24 24 0 0 0 28 48 V208 A24 24 0 0 0 52 232 H204 A24 24 0 0 0 228 208 V92"
+        fill="none" stroke="#35566B" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M112 176 L248 40" fill="none" stroke="#E09A3E" stroke-width="28" stroke-linecap="round"/>
+</svg>

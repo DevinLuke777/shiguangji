@@ -1,0 +1,172 @@
+{% extends "base.html" %}
+{% block title %}存储统计 - 拾光集{% endblock %}
+{% block content %}
+{% set total_b = report['total_bytes'] or 0 %}
+{% set item_cnt = report['item_count'] or 0 %}
+{% set cache_b = report['cache_bytes'] or 0 %}
+{% set avg_b = (total_b // item_cnt) if item_cnt > 0 else 0 %}
+{% set ns = namespace(vid_cnt=0, vid_bytes=0, img_cnt=0, img_bytes=0) %}
+{% for mt in report['media_types'] %}
+  {% if mt['key'] == 'video' %}
+    {% set ns.vid_cnt = mt['count'] %}
+    {% set ns.vid_bytes = mt['bytes'] %}
+  {% elif mt['key'] == 'image' %}
+    {% set ns.img_cnt = mt['count'] %}
+    {% set ns.img_bytes = mt['bytes'] %}
+  {% endif %}
+{% endfor %}
+{% set vid_pct = (ns.vid_bytes * 100.0 / total_b) if total_b > 0 else 0.0 %}
+{% set img_pct = (ns.img_bytes * 100.0 / total_b) if total_b > 0 else 0.0 %}
+<div class="storage-page">
+  <div class="storage-nav">
+    <a class="back" href="/">← 返回列表</a>
+    <a class="back" href="/stats">返回统计 →</a>
+  </div>
+
+  <div class="storage-head">
+    <div class="storage-head-info">
+      <h1 class="storage-title">存储统计</h1>
+      <div class="storage-time">统计时间：{{ report['computed_at'] }}（北京时间）</div>
+    </div>
+    <a class="storage-refresh" href="/storage?fresh=1">重新统计</a>
+  </div>
+
+  <div class="storage-kpi-grid">
+    <div class="storage-kpi is-primary">
+      <div class="storage-kpi-label">媒体占用</div>
+      <div class="storage-kpi-num">{{ fmt_bytes(total_b) }}</div>
+      <div class="storage-kpi-sub">含缓存共 {{ fmt_bytes(total_b + cache_b) }}</div>
+    </div>
+    <div class="storage-kpi">
+      <div class="storage-kpi-label">条目数</div>
+      <div class="storage-kpi-num">{{ item_cnt }}</div>
+      <div class="storage-kpi-sub">有效媒体目录总数</div>
+    </div>
+    <div class="storage-kpi">
+      <div class="storage-kpi-label">平均单条大小</div>
+      <div class="storage-kpi-num">{{ fmt_bytes(avg_b) }}</div>
+
+    </div>
+    <div class="storage-kpi">
+      <div class="storage-kpi-label">缓存占用</div>
+      <div class="storage-kpi-num">{{ fmt_bytes(cache_b) }}</div>
+      <div class="storage-kpi-sub">兼容转码与头像缓存</div>
+    </div>
+  </div>
+
+  <section class="storage-card">
+    <div class="storage-sec-head">
+      <h2 class="storage-sec-title">媒体类型比例</h2>
+      <span class="storage-sec-sub">按实际占用字节占比</span>
+    </div>
+    <div class="storage-type-track" role="img" aria-label="视频 {{ '%.1f'|format(vid_pct) }}%，图文 {{ '%.1f'|format(img_pct) }}%">
+      {% if total_b > 0 %}
+        {% if ns.vid_bytes > 0 %}
+        <div class="storage-type-seg is-video" style="width:{{ '%.2f'|format(vid_pct) }}%" title="视频 {{ fmt_bytes(ns.vid_bytes) }} ({{ '%.1f'|format(vid_pct) }}%)"></div>
+        {% endif %}
+        {% if ns.img_bytes > 0 %}
+        <div class="storage-type-seg is-image" style="width:{{ '%.2f'|format(img_pct) }}%" title="图文 {{ fmt_bytes(ns.img_bytes) }} ({{ '%.1f'|format(img_pct) }}%)"></div>
+        {% endif %}
+      {% endif %}
+    </div>
+    <div class="storage-type-legend">
+      <div class="storage-type-item">
+        <div class="storage-type-head">
+          <span class="storage-dot is-video"></span>
+          <span class="storage-type-name">视频</span>
+          <span class="storage-type-pct">{{ '%.1f'|format(vid_pct) }}%</span>
+        </div>
+        <div class="storage-type-val">{{ fmt_bytes(ns.vid_bytes) }} <span class="storage-type-cnt">· {{ ns.vid_cnt }} 条</span></div>
+      </div>
+      <div class="storage-type-item">
+        <div class="storage-type-head">
+          <span class="storage-dot is-image"></span>
+          <span class="storage-type-name">图文</span>
+          <span class="storage-type-pct">{{ '%.1f'|format(img_pct) }}%</span>
+        </div>
+        <div class="storage-type-val">{{ fmt_bytes(ns.img_bytes) }} <span class="storage-type-cnt">· {{ ns.img_cnt }} 条</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="storage-card">
+    <div class="storage-sec-head">
+      <h2 class="storage-sec-title">平台分布</h2>
+      <span class="storage-sec-sub">占宽按总容量占比 · 按占用降序</span>
+    </div>
+    {% if report['platforms'] %}
+    <div class="storage-bars">
+      {% for p in report['platforms'] %}
+      {% set p_pct = (p['bytes'] * 100.0 / total_b) if total_b > 0 else 0.0 %}
+      <div class="storage-bar-row">
+        <div class="storage-bar-top">
+          <div class="storage-bar-label">
+            <span class="history-plat t-{{ p['platform'] }}">{{ '推特' if p['platform'] == 'X' else (p['platform'] or '未知') }}</span>
+            <span class="storage-bar-cnt">{{ p['count'] }} 条</span>
+          </div>
+          <div class="storage-bar-val">
+            <strong>{{ fmt_bytes(p['bytes']) }}</strong>
+            <span class="storage-bar-pct">{{ '%.1f'|format(p_pct) }}%</span>
+          </div>
+        </div>
+        <div class="storage-bar-track">
+          <div class="storage-bar-fill t-{{ p['platform'] }}" style="width:{{ '%.2f'|format(p_pct) }}%"></div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="storage-empty">暂无平台占用数据</div>
+    {% endif %}
+  </section>
+
+  <section class="storage-card">
+    <div class="storage-sec-head">
+      <h2 class="storage-sec-title">按月存储分布</h2>
+      <span class="storage-sec-sub">共 {{ report['months']|length }} 个月份</span>
+    </div>
+    {% if report['months'] %}
+    {% set max_mb = report['months']|map(attribute='bytes')|max %}
+    <div class="storage-month-list">
+      {% for m in report['months'] %}
+      {% set m_pct = (m['bytes'] * 100.0 / max_mb) if max_mb > 0 else 0.0 %}
+      <div class="storage-month-row">
+        <span class="storage-month-key">{{ m['month'] }}</span>
+        <div class="storage-month-track">
+          <div class="storage-month-fill" style="width:{{ '%.2f'|format(m_pct) }}%"></div>
+        </div>
+        <span class="storage-month-meta">
+          <strong>{{ fmt_bytes(m['bytes']) }}</strong>
+          <em>{{ m['count'] }} 条</em>
+        </span>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="storage-empty">暂无月份数据</div>
+    {% endif %}
+  </section>
+
+  <section class="storage-card">
+    <div class="storage-sec-head">
+      <h2 class="storage-sec-title">最大条目{% if report['top_items'] %} Top {{ report['top_items']|length }}{% endif %}</h2>
+      <span class="storage-sec-sub">按单条目录大小降序</span>
+    </div>
+    {% if report['top_items'] %}
+    <div class="storage-top-list">
+      {% for it in report['top_items'] %}
+      <a class="storage-top-item" href="/item/{{ it['id'] }}">
+        <span class="storage-top-rank {% if loop.index <= 3 %}is-top{% endif %}">{{ loop.index }}</span>
+        <span class="history-plat t-{{ it['platform'] }}">{{ '推特' if it['platform'] == 'X' else (it['platform'] or '未知') }}</span>
+        <span class="storage-top-title">{{ it['title'] or ('无标题 #' ~ it['id']) }}</span>
+        <span class="storage-top-size">{{ fmt_bytes(it['size_bytes']) }}</span>
+        <span class="storage-top-go" aria-hidden="true">›</span>
+      </a>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="storage-empty">暂无收藏条目</div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

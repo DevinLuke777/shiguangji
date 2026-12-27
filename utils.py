@@ -10,7 +10,7 @@ import urllib.request
 import urllib.parse
 from collections import OrderedDict
 from typing import Optional, Tuple, List
-from config import UA_MOBILE, UA_DESKTOP, VIDEO_EXT, IMAGE_EXT, MEDIA_ROOT
+from config import UA_MOBILE, UA_DESKTOP, VIDEO_EXT, IMAGE_EXT, MEDIA_ROOT, DB_PATH, COMPAT_CACHE_DIR
 from logger import log
 
 # ── 内容指纹 / 回收目录（去重规则）──────────────────
@@ -97,7 +97,7 @@ def is_image(filename: str) -> bool:
 def list_item_files(rel_path: str) -> List[str]:
     """
     列出条目目录下的媒体文件（相对路径），供详情页使用。
-    排除隐藏文件和 _thumb.jpg，按自然排序。
+    排除隐藏文件和 _thumb.jpg（允许点开头作品目录下同名非空普通 .mp4），按自然排序。
     返回 [rel_path/f1, rel_path/f2, ...]
     """
     if not rel_path:
@@ -109,12 +109,31 @@ def list_item_files(rel_path: str) -> List[str]:
     if not os.path.isdir(d):
         return []
 
+    import stat
+    from pathlib import Path
+
     def natural_key(s: str):
         return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', s)]
 
+    dir_name = os.path.basename(d) if d != str(Path(MEDIA_ROOT).resolve()) else ""
+
+    def _is_allowed_dot_mp4(name: str) -> bool:
+        if not dir_name.startswith(".") or name.startswith(("..", "._")):
+            return False
+        stem, ext = os.path.splitext(name)
+        if stem != dir_name or ext.lower() != ".mp4":
+            return False
+        try:
+            st = os.lstat(os.path.join(d, name))
+        except OSError:
+            return False
+        return stat.S_ISREG(st.st_mode) and st.st_size > 0
+
     files = []
     for f in sorted(os.listdir(d), key=natural_key):
-        if f.startswith(".") or f == "_thumb.jpg":
+        if f == "_thumb.jpg":
+            continue
+        if f.startswith(".") and not _is_allowed_dot_mp4(f):
             continue
         files.append(os.path.join(rel_path, f).replace("\\", "/"))
     return files
@@ -129,6 +148,31 @@ def safe_media_path(rel_path: str) -> str:
     full = (Path(MEDIA_ROOT) / rel_path).resolve()
     full.relative_to(Path(MEDIA_ROOT).resolve())  # 越界抛 ValueError
     return str(full)
+
+
+def compat_cache_key(relpath: str, size: int, mtime_ns: int) -> str:
+    """
+    计算视频兼容转码缓存键（sha1 前 20 位十六进制）。
+    仅依赖相对媒体根路径、文件大小与纳秒级 mtime，宿主机与容器计算结果一致；
+    源文件替换或变动后键自动失效。
+    """
+    norm = str(relpath or "").replace("\\", "/").strip("/")
+    norm = "/".join(p for p in norm.split("/") if p and p != ".")
+    payload = f"{norm}\0{int(size)}\0{int(mtime_ns)}".encode("utf-8")
+    return hashlib.sha1(payload).hexdigest()[:20]
+
+
+def compat_relpath(full_path: str, media_root: Optional[str] = None) -> str:
+    """把媒体绝对路径规范化为相对媒体根的 POSIX 相对路径。"""
+    from pathlib import Path
+    root = Path(media_root if media_root is not None else MEDIA_ROOT).resolve()
+    return Path(full_path).resolve().relative_to(root).as_posix()
+
+
+def compat_cache_path(key: str, cache_dir: Optional[str] = None) -> str:
+    """返回兼容转码缓存文件路径 <cache_dir>/<key>.mp4。"""
+    base = cache_dir if cache_dir is not None else (os.environ.get("COMPAT_CACHE_DIR") or COMPAT_CACHE_DIR)
+    return os.path.join(base, f"{key}.mp4")
 
 
 def pick_stream(html: str) -> Tuple[Optional[str], Optional[str]]:

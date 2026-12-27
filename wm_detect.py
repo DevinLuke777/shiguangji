@@ -3,12 +3,15 @@
 """
 拾光集 · 水印检测（形状识别版，不依赖 OCR）
 
-原理：小红书水印是「白底圆角药丸 + 深色『小红书』字」的固定徽标。
-      在画面底部条带里找满足以下条件的近白连通块：
-        · 宽高比 2.2–5.2（药丸形）
-        · 尺寸随分辨率成比例（宽度约占画幅 6%–14%）
-        · 内部有 6%–45% 的深色像素（字）
-      多帧命中即判定带水印，避免背景白块误报。
+原理：小红书水印是「白底圆角药丸 + 深色『小红书』字」的固定徽标，
+      会在画面底部（右下）与顶部（左上）之间随时间切换。
+      在画面顶部 30% 与底部 30% 条带里找满足以下条件的近白连通块：
+        · 宽高比 1.55–4.5（药丸形）
+        · 尺寸随分辨率成比例（宽度占画幅 3.5%–16%）
+        · 药丸填充率 0.55–0.98
+        · 位于左 32% 或右 32% 区域（排除居中字幕白框）
+        · 内部有 8%–45% 的深色像素（字）
+      多帧采样命中即判定带水印，避免背景白块误报。
 
 对外函数：
   detect(path, is_video=True) -> bool
@@ -17,13 +20,19 @@ import os
 import subprocess
 import tempfile
 
-import numpy as np
-from PIL import Image
+try:
+    import numpy as np
+    from PIL import Image
+except ImportError:
+    np = None
+    Image = None
 
-BAND_TOP = 0.70          # 只看底部 30%
+BAND_FRAC = 0.30         # 顶部与底部各扫描 30%
+BAND_TOP = 0.70          # 底部条带起点
 WHITE_MIN = 185          # 近白阈值
 SAT_MAX = 34             # 近白要求低饱和
 DARK_MAX = 120           # 字色阈值
+SAMPLE_FRACTIONS = (0.08, 0.25, 0.42, 0.58, 0.75, 0.92)
 
 
 def _frame(path, ss):
@@ -73,10 +82,28 @@ def _components(mask):
     return out
 
 
-def _found_badge(img):
-    """在单帧里找小红书徽标"""
-    h, w, _ = img.shape
-    band = img[int(h * BAND_TOP):, :, :]
+def badge_ok(cw, ch, bw, fill, dark_ratio, x0, x1) -> bool:
+    """判断单个候选白框是否符合小红书药丸徽标判据"""
+    if cw <= 0 or ch <= 0 or bw <= 0:
+        return False
+    ratio = cw / ch
+    if not (1.55 <= ratio <= 4.5):
+        return False
+    if not (0.035 * bw <= cw <= 0.16 * bw):
+        return False
+    if not (0.55 <= fill <= 0.98):
+        return False
+    if not (x0 > 0.68 * bw or x1 < 0.32 * bw):
+        return False
+    if not (0.08 <= dark_ratio <= 0.45):
+        return False
+    return True
+
+
+def _band_has_badge(band) -> bool:
+    """在单个条带里查找符合小红书徽标判据的白框"""
+    if band.size == 0:
+        return False
     r = band[:, :, 0].astype(np.int32)
     g = band[:, :, 1].astype(np.int32)
     b = band[:, :, 2].astype(np.int32)
@@ -91,27 +118,22 @@ def _found_badge(img):
         cw, ch = x1 - x0 + 1, y1 - y0 + 1
         if ch < 6 or cw < 24:
             continue
-        ratio = cw / ch
-        if not (1.55 <= ratio <= 6.0):
-            continue
-        if not (0.035 * bw <= cw <= 0.26 * bw):
-            continue
-        # 药丸填充率（圆角矩形约 0.78–0.92）
         fill = area / (cw * ch)
-        if not (0.42 <= fill <= 0.98):
-            continue
-        # 位置：徽标在右 30%（或左侧 ID 区）
-        if not (x0 > 0.68 * bw or x1 < 0.32 * bw):
-            continue
-        # 内部要有字
         inner = dark[y0:y1 + 1, x0:x1 + 1]
         if inner.size == 0:
             continue
-        dark_ratio = inner.mean()
-        if not (0.04 <= dark_ratio <= 0.55):
-            continue
-        return True
+        dark_ratio = float(inner.mean())
+        if badge_ok(cw, ch, bw, fill, dark_ratio, x0, x1):
+            return True
     return False
+
+
+def _found_badge(img) -> bool:
+    """在单帧顶部 30% 与底部 30% 条带里找小红书徽标"""
+    h = img.shape[0]
+    top_band = img[:int(h * BAND_FRAC), :, :]
+    bottom_band = img[int(h * BAND_TOP):, :, :]
+    return _band_has_badge(top_band) or _band_has_badge(bottom_band)
 
 
 def _duration(path):
@@ -123,7 +145,22 @@ def _duration(path):
         return 0.0
 
 
-def detect(path: str, is_video: bool = True, frames: int = 5) -> bool:
+def sample_times(dur: float, n_frames: int = 6) -> list:
+    """按固定比例生成采样时刻（最多 6 帧，且不超过视频时长）"""
+    if dur <= 0 or n_frames <= 0:
+        return []
+    count = min(int(n_frames), len(SAMPLE_FRACTIONS))
+    times = []
+    for frac in SAMPLE_FRACTIONS[:count]:
+        raw = dur * frac
+        t = round(raw, 2)
+        if t >= dur:
+            t = raw
+        times.append(t)
+    return times
+
+
+def detect(path: str, is_video: bool = True, frames: int = 6) -> bool:
     if not path or not os.path.exists(path):
         return False
     if not is_video:
@@ -131,15 +168,16 @@ def detect(path: str, is_video: bool = True, frames: int = 5) -> bool:
         return bool(img is not None and _found_badge(img))
 
     dur = _duration(path) or 30.0
+    n = 0
     hits = 0
-    for i in range(frames):
-        ss = max(0.5, dur * (0.15 + 0.25 * i))
-        img = _frame(path, round(ss, 2))
+    for ss in sample_times(dur, frames):
+        img = _frame(path, ss)
         if img is None:
             continue
+        n += 1
         if _found_badge(img):
             hits += 1
-    return hits >= 2   # 多帧中命中 2 帧即判定
+    return hits >= 2 or (n <= 1 and hits >= 1)
 
 
 if __name__ == "__main__":
