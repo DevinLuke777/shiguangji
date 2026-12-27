@@ -764,3 +764,45 @@ body:not(.imm-body){padding-bottom:calc(100px + env(safe-area-inset-bottom));scr
 .entry input[name=ids]:focus-visible{outline:2px solid #fff;outline-offset:2px}
 .mgbar button:disabled{opacity:.38;cursor:not-allowed}
 .queue-page{min-height:calc(100dvh - 250px)}
+
+/* 详情页隐藏底部导航，保留安全区 */
+body:not(.imm-body):has(> .detail-page) {
+  padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+}
+.detail-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 0 10px 8px;
+}
+.detail-actions form { margin: 0 0 0 auto; }
+.detail-actions .orig,
+.detail-actions .del-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0 8px;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--sub);
+  color: color-mix(in srgb, var(--sub) 75%, var(--text));
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  text-decoration: none;
+  cursor: pointer;
+}
+.detail-actions .del-btn svg { width: 16px; height: 16px; }
+.detail-actions .orig:focus-visible,
+.detail-actions .orig:active { color: var(--accent); text-decoration: underline; }
+.detail-actions .del-btn:focus-visible,
+.detail-actions .del-btn:active { color: var(--danger); }
+@media (hover: hover) {
+  .detail-actions .orig:hover { color: var(--accent); text-decoration: underline; }
+  .detail-actions .del-btn:hover { color: var(--danger); }
+}

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ it['title'] or '详情' }} - 拾光集{% endblock %}
 {% block content %}
-<div class="page">
+<div class="page detail-page">
   <a class="back" href="/">← 返回</a>
   <a class="back imm-btn" href="/immersive?start={{ it['id'] }}" title="沉浸浏览">{{ icon('expand') }} 沉浸</a>
   <div class="card-box">
@@ -99,8 +99,13 @@
       {% endif %}
     </div>
 
-    {% if it['original_url'] %}<div class="orig"><a href="{{ it['original_url'] }}" target="_blank">{{ it['original_url'] }}</a></div>{% endif %}
-    <div style="margin-top:20px;border-top:1px solid var(--border);padding-top:16px">
+    <div class="detail-actions">
+      {% if it['original_url'] %}
+      <a class="orig" href="{{ it['original_url'] }}" target="_blank"
+         rel="noopener noreferrer" aria-label="打开原链接（新标签页）">
+        打开原链接 <span aria-hidden="true">↗</span>
+      </a>
+      {% endif %}
       <form method="post" action="/delete/{{ it['id'] }}" onsubmit="return confirm('确定删除这条收藏？本地文件也会一并删除！')">
         <button type="submit" class="del-btn">{{ icon('delete') }} 删除这条收藏</button>
       </form>
@@ -747,3 +752,4 @@ function showShortcutHelp(){
 }
 </script>
 {% endblock %}
+{% block tabbar %}{% endblock %}
