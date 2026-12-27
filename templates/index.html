@@ -58,7 +58,8 @@
 {% for col in columns %}
 <div class="col">
 {% for it in col %}
-<div class="entry" data-idx="{{ it['idx'] }}">
+<div class="entry" data-idx="{{ it['idx'] }}" data-id="{{ it['id'] }}" data-fav="{{ '1' if it['fav'] else '0' }}"
+     data-orig="{{ (it['original_url'] or '')|e }}" data-author="{{ (it['author_name'] or '')|e }}">
 {% if mode == 'manage' %}
   <input type="checkbox" name="ids" value="{{ it['id'] }}" aria-label="选择 {{ it['title'] or it['id'] }}">
 {% endif %}
@@ -78,7 +79,13 @@
     <span class="when">{% if not platform %}{{ '推特' if it['platform'] == 'X' else it['platform'] }}{% if it['created_at'] %} · {% endif %}{% endif %}{{ it['created_at'][:10] if it['created_at'] else '' }}</span>
   </div>
 </a>
-{% if mode != 'manage' %}<a class="imm-go" href="/immersive?start={{ it['id'] }}" data-imm="{{ it['id'] }}" title="沉浸浏览" aria-label="从此条开始沉浸浏览">{{ icon('expand') }}</a>{% endif %}
+{% if mode != 'manage' %}<a class="imm-go" href="/immersive?start={{ it['id'] }}" data-imm="{{ it['id'] }}" title="沉浸浏览" aria-label="从此条开始沉浸浏览">{{ icon('expand') }}</a>
+<button type="button" class="card-menu-btn" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false" aria-controls="cardMenu">
+  <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>
+  </svg>
+</button>
+{% endif %}
 </div>
 {% endfor %}
 </div>
@@ -106,6 +113,16 @@
   <span class="cur">{{ page }} / {{ total_pages }}</span>
   {% if page < total_pages %}<a href="{{ url_next }}" data-role="next">下一页 →</a>{% endif %}
 </div>
+{% endif %}
+{% if mode != 'manage' %}
+<div class="card-menu" id="cardMenu" role="menu" aria-label="更多操作" hidden>
+  <button type="button" role="menuitem" tabindex="-1" data-action="fav">特别收藏</button>
+  <a role="menuitem" tabindex="-1" data-action="immersive">从这里沉浸浏览</a>
+  <a role="menuitem" tabindex="-1" data-action="author">按作者筛选</a>
+  <button type="button" role="menuitem" tabindex="-1" data-action="copy">复制原链接</button>
+  <button type="button" role="menuitem" tabindex="-1" data-action="delete">删除这条</button>
+</div>
+<div class="card-menu-status" role="status"></div>
 {% endif %}
 {% endblock %}
 
@@ -547,4 +564,162 @@ bindCoverImgs(document);
   btn.addEventListener('click',function(){window.scrollTo({top:0,behavior:'smooth'})});
 })();
 </script>
+{% if mode != 'manage' %}
+<script>
+(function(){
+  const menu = document.getElementById('cardMenu');
+  const status = document.querySelector('.card-menu-status');
+  const fav = menu.querySelector('[data-action="fav"]');
+  const author = menu.querySelector('[data-action="author"]');
+  const copy = menu.querySelector('[data-action="copy"]');
+  const pending = new WeakSet();
+  let trigger = null, timer;
+
+  function notify(message){
+    clearTimeout(timer);
+    status.textContent = message;
+    timer = setTimeout(() => { status.textContent = ''; }, 1600);
+  }
+
+  function closeMenu(restoreFocus){
+    if(!trigger) return;
+    const button = trigger;
+    trigger = null;
+    menu.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+    if(restoreFocus) button.focus({preventScroll:true});
+  }
+
+  function updateFav(entry){
+    fav.textContent = entry.dataset.fav === '1' ? '取消特别收藏' : '特别收藏';
+    fav.disabled = pending.has(entry);
+  }
+
+  function openMenu(button){
+    const entry = button.closest('.entry');
+    const data = entry.dataset;
+    trigger = button;
+    button.setAttribute('aria-expanded', 'true');
+    updateFav(entry);
+    menu.querySelector('[data-action="immersive"]').href = '/immersive?start=' + encodeURIComponent(data.id);
+    author.hidden = !data.author.trim();
+    author.href = '/?author=' + encodeURIComponent(data.author);
+    copy.hidden = !data.orig.trim();
+
+    const rect = button.getBoundingClientRect();
+    const view = window.visualViewport;
+    const left = (view ? view.offsetLeft : 0) + 8;
+    const top = (view ? view.offsetTop : 0) + 8;
+    const width = (view ? view.width : document.documentElement.clientWidth) - 16;
+    const height = (view ? view.height : window.innerHeight) - 16;
+    menu.style.maxWidth = width + 'px';
+    menu.style.maxHeight = height + 'px';
+    menu.hidden = false;
+    menu.scrollTop = 0;
+    const w = menu.offsetWidth, h = menu.offsetHeight;
+    const below = rect.bottom + 6;
+    const y = below + h <= top + height ? below : rect.top - h - 6;
+    menu.style.left = Math.max(left, Math.min(rect.right - w, left + width - w)) + 'px';
+    menu.style.top = Math.max(top, Math.min(y, top + height - h)) + 'px';
+    menu.querySelector('[role="menuitem"]:not(:disabled)').focus({preventScroll:true});
+  }
+
+  async function toggleFav(entry){
+    if(pending.has(entry)) return;
+    pending.add(entry);
+    try {
+      const response = await fetch('/api/fav/' + encodeURIComponent(entry.dataset.id), {method:'POST'});
+      if(!response.ok) throw new Error();
+      const data = await response.json();
+      if(!data.ok) throw new Error();
+      entry.dataset.fav = data.fav ? '1' : '0';
+      const cover = entry.querySelector('.cover');
+      const badge = cover.querySelector('.fav-badge');
+      if(data.fav && !badge){
+        const star = document.createElement('span');
+        star.className = 'fav-badge';
+        star.title = '特别收藏';
+        star.setAttribute('aria-label', star.title);
+        star.innerHTML = {{ icon('star')|tojson }};
+        cover.appendChild(star);
+      } else if(!data.fav && badge) badge.remove();
+    } catch(error){
+      notify('特别收藏更新失败，请重试');
+    } finally {
+      pending.delete(entry);
+      if(!trigger || entry.contains(trigger)) updateFav(entry);
+    }
+  }
+
+  async function copyLink(orig){
+    try {
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        await navigator.clipboard.writeText(orig);
+      } else {
+        const previous = document.activeElement;
+        const field = document.createElement('textarea');
+        field.value = orig;
+        field.readOnly = true;
+        field.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+        document.body.appendChild(field);
+        try {
+          field.select();
+          if(!document.execCommand('copy')) throw new Error();
+        } finally {
+          field.remove();
+          previous.focus({preventScroll:true});
+        }
+      }
+      notify('已复制');
+    } catch(error){
+      notify('复制失败，请检查剪贴板权限');
+    }
+  }
+
+  document.addEventListener('click', function(event){
+    const button = event.target.closest('.card-menu-btn');
+    if(button){
+      const same = button === trigger;
+      closeMenu(false);
+      if(!same) openMenu(button);
+      return;
+    }
+    if(!trigger) return;
+    if(!menu.contains(event.target)) return closeMenu(false);
+    const item = event.target.closest('[data-action]');
+    if(!item) return;
+    const entry = trigger.closest('.entry');
+    closeMenu(true);
+    switch(item.dataset.action){
+      case 'fav': toggleFav(entry); break;
+      case 'copy': copyLink(entry.dataset.orig); break;
+      case 'delete':
+        if(!confirm('确定删除这条收藏？本地文件也会一并删除！')) return;
+        const form = document.createElement('form');
+        form.method = 'POST';
+        form.action = '/delete/' + encodeURIComponent(entry.dataset.id);
+        document.body.appendChild(form);
+        form.submit();
+    }
+  }, true);
+
+  document.addEventListener('keydown', function(event){
+    if(!trigger) return;
+    if(event.key === 'Escape' || event.key === 'Tab') return closeMenu(true);
+    if(event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    const items = Array.from(menu.querySelectorAll('[role="menuitem"]:not([hidden]):not(:disabled)'));
+    const step = event.key === 'ArrowDown' ? 1 : -1;
+    items[(items.indexOf(document.activeElement) + step + items.length) % items.length].focus();
+  });
+  function dismiss(){ closeMenu(false); }
+  window.addEventListener('scroll', dismiss, {passive:true});
+  window.addEventListener('resize', dismiss);
+  if(window.visualViewport){
+    window.visualViewport.addEventListener('scroll', dismiss);
+    window.visualViewport.addEventListener('resize', dismiss);
+  }
+})();
+</script>
+{% endif %}
 {% endblock %}
