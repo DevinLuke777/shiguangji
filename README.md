@@ -149,6 +149,9 @@ python3 download_worker.py --drain     # 手动跑一次队列
 
 ## 🗓️ 更新记录
 
+**2026-12-27**（1.4.1）
+- 给 favicon/apple-touch-icon/logo.svg 链接加 `?v=2` 强制浏览器刷新（旧图标缓存）
+
 **2026-12-27**（1.4.0）
 - 换新 Logo「拾光盒子」：蓝底（#007aff）白框收藏盒 + 金色光束 + 四角星；同步重生成 favicon(ico/svg/16/32/48)、apple-touch-icon、PWA icon-192/512/maskable 与站内 logo.png
 
