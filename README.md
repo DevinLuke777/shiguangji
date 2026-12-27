@@ -149,6 +149,9 @@ python3 download_worker.py --drain     # 手动跑一次队列
 
 ## 🗓️ 更新记录
 
+**2026-12-27**（1.4.0）
+- 换新 Logo「拾光盒子」：蓝底（#007aff）白框收藏盒 + 金色光束 + 四角星；同步重生成 favicon(ico/svg/16/32/48)、apple-touch-icon、PWA icon-192/512/maskable 与站内 logo.png
+
 **2026-12-27**（1.3.8）
 - 底部导航动画按 Apple HIG motion 改：只动 transform/opacity，展开为 iOS 式从底部上滑（0.36s, cubic-bezier(.32,.72,0,1)）+ 圆钮缩小淡出；收起按钮挪进胶囊右端；尊重 prefers-reduced-motion
 

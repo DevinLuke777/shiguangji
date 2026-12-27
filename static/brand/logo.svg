@@ -1,6 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <title>拾光集</title>
-  <path d="M96 28 H56 A28 28 0 0 0 28 56 V200 A28 28 0 0 0 56 228 H200 A28 28 0 0 0 228 200 V96"
-        fill="none" stroke="#35566B" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M124 168 L240 52" fill="none" stroke="#E09A3E" stroke-width="20" stroke-linecap="round"/>
+  <rect width="512" height="512" rx="112" fill="#007aff"/>
+  <rect x="120" y="130" width="272" height="252" rx="44" fill="none" stroke="#ffffff" stroke-width="40" stroke-linejoin="round"/>
+  <path d="M204 360 L356 208" fill="none" stroke="#ffc24a" stroke-width="40" stroke-linecap="round"/>
+  <path d="M388 84 l14 34 34 14 -34 14 -14 34 -14 -34 -34 -14 34 -14 z" fill="#ffc24a"/>
 </svg>
