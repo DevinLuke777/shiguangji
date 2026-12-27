@@ -743,3 +743,6 @@ body:not(.imm-body):has(> .detail-page) {
     .rand-next-btn,.lm-retry,.vbtn,.fav-btn,.pagination a,.back,.scancel,.stats-page nav a,.issue-links a,
     .mgbar a,.queue-page>p a,.no-result a,.topbar [role=status] a,.live-save-link,.detail-actions .orig,
     .detail-actions .del-btn,.imm-empty-btn,.imm-car-nav,.imm-sound-pill,.imm-act-btn,.lb-btn,.lb .x,.lb .nav):not(:disabled):active{filter:brightness(.85)}
+
+/* 返回 / 沉浸 同行基线对齐：避免 inline-flex 内含 SVG 时整块上移 */
+.back,.back.imm-btn{vertical-align:middle}
