@@ -15,7 +15,7 @@
 - 🎬 视频内联播放、图片网格 + **Lightbox 灯箱**
 - 👤 作者头像本地代理（防外链打乱布局）
 - 🖼️ 自动缩略图（视频抽帧/图片缩放）
-- 📥 **网页粘贴链接自动入库**：顶部输入框粘抖音/小红书/微博/X/TikTok 链接 → 后台队列自动下载归档入库（详见 `download_worker.py`），零手动干预
+- 📥 **网页粘贴链接自动入库**：点击首页右上角「＋」，粘贴抖音/小红书/微博/X/TikTok 链接 → 后台队列自动下载归档入库（详见 `download_worker.py`），零手动干预
 - 🏠 **主页批量入库**：粘贴主页链接（如 `tiktok.com/@user`、`weibo.com/u/123`、`xiaohongshu.com/user/profile/xxx`）→ 自动展开最新 20 条 → 逐条下载归档，已收藏自动跳过
 
 ## 📦 快速部署（Docker）
@@ -137,7 +137,7 @@ exiftool 不可用时降级为只保证同名配对（可用 iOS 快捷指令手
 
 ## 📥 网页粘贴自动入库（download_worker.py）
 
-顶部输入框粘链接 → 写 `_queue.json` → 宿主机 worker（哨兵 3 秒轮询 / cron 兜底）处理：
+点击首页右上角「＋」，粘贴链接 → 写 `_queue.json` → 宿主机 worker（哨兵 3 秒轮询 / cron 兜底）处理：
 
 - **抖音**使用 `douyin_parse.py` 获取作品详情，worker 直连下载并为同名目录添加 `_2`、`_3` 后缀。
 - **微博**支持帖子链接和跳转到微博的 `t.cn` 短链。优先下载主视频，无主视频时按顺序保存图集和配套实况。`refetch_weibo_gif.py` 使用 `MEDIA_ROOT` 和 `DB_PATH`，旧图默认备份到媒体目录下的 `.weibo-jpg-backup`，可通过 `WEIBO_GIF_BACKUP` 指定备份目录。
@@ -149,6 +149,9 @@ python3 download_worker.py --drain     # 手动跑一次队列
 ```
 
 ## 🗓️ 更新记录
+
+**2026-12-30**（1.9.1）
+- 首页搜索条常驻，点击右上角「＋」展开入库框，再次点击即可收起。
 
 **2026-12-29**（1.9.0）
 - 微博下载脱离轻解析：新增 `weibo_parse.py`（`m.weibo.cn/statuses/show` 取正文/作者/图片/主视频/实况，支持 `t.cn` 和视频页短链解析），`download_weibo`、`ingest.get_meta_weibo`、`refetch_weibo_gif.py` 全部改原生；清理 `LITE_PARSER_URL`、`wm_batch_fix.py` 默认 env、`_lite_leftovers_to_trash` 等残留——**拾光集不再依赖轻解析，可独立运行**

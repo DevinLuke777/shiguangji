@@ -12,10 +12,17 @@
       <a class="sbtn imm-btn" href="{{ immersive_url() }}" title="沉浸浏览" aria-label="沉浸浏览">{{ icon('expand') }}</a>
       <a class="sbtn health-btn" href="/health" title="收藏健康检查" aria-label="收藏健康检查">{{ icon('health') }}</a>
       <a class="sbtn random-btn" href="/random" title="随机看一条" aria-label="随机看一条">{{ icon('random') }}</a>
-      <button type="button" class="sbtn" id="sOpen" onclick="openSearch()" {% if q %}style="display:none"{% endif %} aria-label="搜索">{{ icon('search') }}</button>
+      <button type="button" class="sbtn" id="addOpen" title="入库" aria-label="入库" aria-controls="addForm" aria-expanded="false">{{ icon('plus') }}</button>
     </div>
   </div>
-  <form method="post" action="/add" id="addForm" class="search-row" {% if q %}style="display:none"{% endif %}>
+  <div class="search-bar" id="sBox">
+    <form class="search-row" method="get" style="flex:1;min-width:0">
+      <input type="search" name="q" id="sInput" placeholder="搜索标题/作者/内容…" value="{{ q }}" style="-webkit-appearance:none;appearance:none">
+      {% for k in ('platform', 'author', 'media', 'sort', 'mode', 'fav') %}{% if state[k] %}<input type="hidden" name="{{ k }}" value="{{ state[k] }}">{% endif %}{% endfor %}
+      {% if q %}<a class="scancel" href="{{ url_cancel_search }}">取消</a>{% endif %}
+    </form>
+  </div>
+  <form method="post" action="/add" id="addForm" class="search-row" style="display:none">
     <input type="text" name="links" aria-label="入库链接" placeholder="粘贴作品链接或主页批量入库">
     <button type="submit">入库</button>
   </form>
@@ -24,13 +31,6 @@
   {% elif request.args.get('msg') == 'no_link' %}
   <div role="alert">没有识别到有效链接</div>
   {% endif %}
-  <div class="search-bar" id="sBox" style="display:{% if q %}flex{% else %}none{% endif %}">
-    <form class="search-row" method="get" style="flex:1;min-width:0">
-      <input type="search" name="q" id="sInput" placeholder="搜索标题/作者/内容…" value="{{ q }}" style="-webkit-appearance:none;appearance:none">
-      {% for k in ('platform', 'author', 'media', 'sort', 'mode', 'fav') %}{% if state[k] %}<input type="hidden" name="{{ k }}" value="{{ state[k] }}">{% endif %}{% endfor %}
-      <a class="scancel" href="{{ url_cancel_search }}">取消</a>
-    </form>
-  </div>
   <div class="filter-row">
     <button type="button" class="chip {% if not platform %}active{% endif %}" data-href="{{ url_no_plat }}" onclick="location.href=this.dataset.href" aria-pressed="{{ 'false' if platform else 'true' }}">全部</button>
     {% for p in platforms %}
@@ -51,7 +51,7 @@
 </div>
 
 {% if not items %}
-<div class="no-result">没有找到内容<span class="tip">{% if q %}换个关键词试试{% elif fav %}可在详情页加入特别收藏{% elif platform or author or media %}试试其他筛选条件{% else %}粘贴链接，收藏第一条内容{% endif %}</span></div>
+<div class="no-result">没有找到内容<span class="tip">{% if q %}换个关键词试试{% elif fav %}可在详情页加入特别收藏{% elif platform or author or media %}试试其他筛选条件{% else %}点右上角「＋」粘贴链接，收藏第一条内容{% endif %}</span></div>
 {% endif %}
 
 {% if mode == 'manage' %}
@@ -167,24 +167,24 @@ var addForm=document.getElementById('addForm');
 function clearDraft(){try{sessionStorage.removeItem('pendingLinks');}catch(_){}}
 try{addForm.elements.links.value=sessionStorage.getItem('pendingLinks')||addForm.elements.links.value;}catch(_){}
 if(!document.getElementById('sInput').defaultValue) clearDraft();
-addForm.addEventListener('submit',clearDraft);
+function saveDraft(){try{sessionStorage.setItem('pendingLinks',addForm.elements.links.value);}catch(_){}}
 document.querySelector('#sBox form').addEventListener('submit',saveDraft);
 document.querySelectorAll('.filter-row,.seg').forEach(function(group){group.addEventListener('click',saveDraft,true);});
-function saveDraft(){try{sessionStorage.setItem('pendingLinks',addForm.elements.links.value);}catch(_){}}
-document.querySelector('.scancel').addEventListener('click',function(event){
-  if(document.getElementById('sInput').defaultValue){saveDraft();return;}
-  event.preventDefault();
-  document.getElementById('sBox').style.display='none';
-  document.getElementById('sOpen').style.display='';
-  addForm.style.display='';addForm.elements.links.focus();
-});
-function openSearch(){
-  addForm.style.display='none';
-  var b=document.getElementById('sBox'); if(!b) return;
-  b.style.display='flex';
-  var o=document.getElementById('sOpen'); if(o) o.style.display='none';
-  var i=document.getElementById('sInput'); if(i) i.focus();
+{% if q %}document.querySelector('.scancel').addEventListener('click',saveDraft);{% endif %}
+var addOpen=document.getElementById('addOpen');
+function setAddOpen(open){
+  addForm.style.display=open?'flex':'none';
+  addOpen.setAttribute('aria-expanded',String(open));
+  addOpen.title=open?'收起入库':'入库';
+  if(open) addForm.elements.links.focus();
 }
+addOpen.addEventListener('click',function(){
+  setAddOpen(addOpen.getAttribute('aria-expanded')!=='true');
+});
+addForm.addEventListener('submit',function(){
+  clearDraft();
+  setAddOpen(false);
+});
 (function(){
   var tb=document.querySelector('.topbar');
   if(!tb||!('IntersectionObserver' in window)) return;
