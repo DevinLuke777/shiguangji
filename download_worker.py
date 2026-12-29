@@ -2,7 +2,7 @@
 """
 拾光集 · 后台自动入库队列 worker（模块化重构版）
 从 _queue.json 读取 pending 链接，自动:
-  抖音    -> 轻解析(8086) 解析下载 -> 归档 -> ingest
+  抖音    -> 网页详情接口 -> 直链下载 -> 归档 -> ingest
   小红书视频 -> 短链展开 -> 挖 309/258 无水印流 -> 下载 -> 归档 -> ingest
   小红书图文 -> XHS-Downloader + cookie 下无水印原图 -> 归档 -> ingest
                (token 过期则降级 sns-webpic 带水印渲染图并标记 degraded)
@@ -28,10 +28,11 @@ import urllib.request
 from datetime import datetime
 from typing import List
 
+import douyin_parse
 from config import (
     MEDIA_ROOT, QUEUE_FILE, QUEUE_LOCK, INGEST_SCRIPT,
     WORKER_PYTHON, XHS_PYTHON, XHS_DIR, XHS_COOKIE_FILE,
-    LITE_PARSER_URL, PROXY_URL, UA_MOBILE, UA_DESKTOP, BARK_URL,
+    PROXY_URL, UA_MOBILE, UA_DESKTOP, BARK_URL,
 )
 from queue_manager import (
     load_queue,
@@ -131,53 +132,11 @@ def gen_thumb(d, title, is_video):
 
 # ── 抖音 ──────────────────────────────────────────────
 def download_douyin(url):
-    """轻解析解析+下载，返回 (relative_path, title, platform, author)"""
-    real = url
-    m = re.search(r"v\.douyin\.com/([A-Za-z0-9_-]+)/", url)
-    if not m and re.search(r"douyin\.com", url):
-        mm = re.search(r"/(video|note)/(\d+)", url)
-        if mm:
-            real = f"https://www.iesdouyin.com/share/{mm.group(1)}/{mm.group(2)}/"
-    if "iesdouyin" not in real:
-        short = re.search(r"https://v\.douyin\.com/[A-Za-z0-9_-]+/?", url)
-        if short:
-            try:
-                real = _OPENER.open(urllib.request.Request(short.group(0), headers={"User-Agent": UA_I}), timeout=15).geturl()
-            except Exception:
-                real = url
+    """读取网页详情并下载，返回 (relative_path, title, platform, author)。"""
+    data = douyin_parse.get_detail(douyin_parse.resolve_id(url))
     date_str = today()
     base = os.path.join(MEDIA, "抖音", date_str)
     os.makedirs(base, exist_ok=True)
-    # 优先直链下载，不再依赖轻解析落盘；仅在直链失败时回退盯 抖音/日期 与暂存目录/日期。
-    staging_root = (os.environ.get("LITE_STAGING_DIR") or "").strip() or "/vol1/1000/拾光集暂存"
-    staging_base = os.path.join(staging_root, date_str)
-    watch_dirs = [base, staging_base]
-    old_untitled = os.path.join(base, "untitled")
-    if os.path.isdir(old_untitled):
-        try:
-            shutil.rmtree(old_untitled)
-        except Exception:
-            pass
-
-    def _sudo_chown(p):
-        try:
-            subprocess.run(["/usr/bin/sudo", "-n", "chown", "-R",
-                            f"{os.getuid()}:{os.getgid()}", p],
-                           capture_output=True, timeout=30)
-        except Exception:
-            pass
-
-    def _listdir_safe(p):
-        try:
-            return os.listdir(p)
-        except PermissionError:
-            _sudo_chown(p)
-            try:
-                return os.listdir(p)
-            except Exception:
-                return []
-        except OSError:
-            return []
 
     def _dy_norm_url(u):
         if not isinstance(u, str):
@@ -305,14 +264,6 @@ def download_douyin(url):
             return url_ext
         return ".jpg"
 
-    pre_names = {w: set(_listdir_safe(w)) for w in watch_dirs}
-    started = time.time()
-    enc = urllib.parse.quote(real, safe="")
-    api = f"{LITE_PARSER_URL}/video/share/url/parse?url={enc}"
-    d = json.loads(fetch(api, timeout=40).decode("utf-8", "ignore"))
-    if d.get("code") != 200:
-        raise RuntimeError(f"轻解析失败: {d.get('msg','?')}")
-    data = d.get("data") or {}
     author = (data.get("author") or {}).get("name") or "未知作者"
     title = clean_title(data.get("title")) or clean_title(author) or f"抖音_{int(time.time())}"
     base_dir = sanitize_filename(title) or f"抖音_{int(time.time())}"
@@ -324,30 +275,23 @@ def download_douyin(url):
         target = make_unique_dir(base, base_dir)
         final_dir = os.path.basename(target)
         dst = os.path.join(target, f"{final_dir}.mp4")
-        video_ok = False
         try:
             _dy_fetch_to_file(video_url, dst, timeout=120)
-            video_ok = True
         except Exception as e:
-            log.warning(f"抖音视频直链下载失败，回退等待轻解析落盘: {type(e).__name__}: {_sanitize_error_text(e)}")
-            for p in (dst, dst + ".part"):
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
+            # _dy_fetch_to_file 已清理 .part，保留异常链供队列区分临时网络错误。
             try:
                 os.rmdir(target)
             except OSError:
                 pass
-        if video_ok:
-            gen_thumb(target, final_dir, is_video=True)
-            return os.path.join("抖音", date_str, final_dir), title, "抖音", author
+            raise RuntimeError("抖音视频直链下载失败") from e
+        gen_thumb(target, final_dir, is_video=True)
+        return os.path.join("抖音", date_str, final_dir), title, "抖音", author
     elif raw_images:
         target = make_unique_dir(base, base_dir)
         final_dir = os.path.basename(target)
         saved_images = 0
-        total_images = 0
+        total_images = len(raw_images)
+        last_error = None
         for idx, item in enumerate(raw_images, 1):
             if isinstance(item, dict):
                 primary = _dy_norm_url(item.get("url"))
@@ -369,13 +313,13 @@ def download_douyin(url):
                     cand_urls.append(u)
             if not cand_urls:
                 continue
-            total_images += 1
             img_blob = None
             used_url = ""
             for cand in cand_urls:
                 try:
                     cand_blob = _dy_fetch_direct(cand, timeout=60)
                 except Exception as e:
+                    last_error = e
                     log.warning(f"抖音图 {idx} 候选直链失败: {type(e).__name__}: {_sanitize_error_text(e)}")
                     continue
                 fmt, _sniff_ext = _sniff_image_format(cand_blob)
@@ -393,6 +337,7 @@ def download_douyin(url):
                 _dy_write_atomic(img_path, img_blob)
                 saved_images += 1
             except Exception as e:
+                last_error = e
                 log.warning(f"抖音图 {idx} 落盘失败: {type(e).__name__}: {_sanitize_error_text(e)}")
                 continue
             if live_url:
@@ -414,166 +359,12 @@ def download_douyin(url):
                 )
             gen_thumb(target, final_dir, is_video=False)
             return os.path.join("抖音", date_str, final_dir), title, "抖音", author
-        log.warning("抖音图文直链全部失败，回退等待轻解析落盘")
         try:
             os.rmdir(target)
         except OSError:
             pass
-    else:
-        log.warning("抖音轻解析未返回直链(video_url/images 均为空)，回退等待轻解析落盘")
-
-    def newest_mtime(p):
-        try:
-            return max((os.path.getmtime(os.path.join(p, f)) for f in os.listdir(p)), default=0)
-        except OSError:
-            return 0
-
-    def _dy_title_score(dirname: str) -> float:
-        """目录名与当前 title 的相似度（0~1）。轻解析目录名带 #话题，用 clean_title 归一比较。"""
-        a = clean_title(dirname) or ""
-        b = title or ""
-        if not a or not b:
-            return 0.0
-        if a == b:
-            return 1.0
-        if a.startswith(b) or b.startswith(a):
-            return 0.8
-        # 去掉空白/标点后的包含关系
-        na = re.sub(r"[\s\W_]+", "", a)
-        nb = re.sub(r"[\s\W_]+", "", b)
-        if na and nb and (na in nb or nb in na):
-            return 0.6
-        return 0.0
-
-    found = None
-    waited = 0
-    _seen_cands = {}
-    _fallback_done = False
-    while waited < 90 or not _fallback_done:
-        _cands = []
-        for wd in watch_dirs:
-            now_names = set(_listdir_safe(wd))
-            new = now_names - pre_names[wd]
-            stale = [n for n in (now_names & pre_names[wd])
-                     if os.path.isdir(os.path.join(wd, n))
-                     and newest_mtime(os.path.join(wd, n)) >= started - 3]
-            for name in list(new) + stale:
-                _p = os.path.join(wd, name)
-                if not os.path.isdir(_p):
-                    continue
-                _sc = _dy_title_score(name)
-                _cands.append((_sc, wd, name))
-                _seen_cands[_p] = (_sc, wd, name)
-        if waited < 90:
-            _picked = sorted([c for c in _cands if c[0] >= 0.8], key=lambda x: x[0], reverse=True)
-        else:
-            _fallback_done = True
-            _picked = sorted(_seen_cands.values(), key=lambda x: x[0], reverse=True)
-        for _sc, wd, _cand_name in _picked:
-            for name in (_cand_name,):
-                p = os.path.join(wd, name)
-                if not os.path.isdir(p):
-                    continue
-                files = _listdir_safe(p)
-                media_files = [f for f in files if f.lower().endswith((".mp4", ".jpg", ".jpeg", ".png", ".mov"))]
-                if media_files:
-                    if wd == staging_base:
-                        _sudo_chown(p)      # 轻解析以 root 写，权限 700，先改属主
-                    found = p
-                    break
-            if found:
-                break
-        if found:
-            break
-        time.sleep(5)
-        waited += 5
-    if not found:
-        if os.path.isdir(old_untitled):
-            files = [f for f in os.listdir(old_untitled)]
-            if any(f.lower().endswith((".mp4", ".mov", ".jpg", ".jpeg", ".png")) for f in files):
-                found = old_untitled
-    if not found:
-        raise RuntimeError("等待抖音落盘超时")
-
-    target = os.path.join(base, base_dir)
-    suffix = 2
-    while os.path.isdir(target):
-        target = os.path.join(base, f"{base_dir}_{suffix}")
-        suffix += 1
-    os.makedirs(target, exist_ok=True)
-    final_dir = os.path.basename(target)
-    moved_video = False
-    for f in list(os.listdir(found)):
-        if f.startswith("."):
-            continue
-        src = os.path.join(found, f)
-        low = f.lower()
-        if low.endswith((".mp4", ".mov", ".webm", ".mkv")):
-            dst = os.path.join(target, f"{final_dir}.mp4")
-            if os.path.exists(dst):
-                os.remove(dst)
-            shutil.move(src, dst)
-            moved_video = True
-        elif low.endswith((".jpg", ".jpeg", ".png")):
-            nm = re.match(r"image_0*(\d+)\.(jpg|jpeg|png)", low)
-            if nm:
-                dst = os.path.join(target, f"{final_dir}_{nm.group(1)}.{nm.group(2)}")
-            else:
-                img_count = sum(1 for x in os.listdir(target) if x.lower().endswith((".jpg", ".jpeg", ".png")))
-                dst = os.path.join(target, f"{final_dir}_{img_count+1}.{low.split('.')[-1]}")
-            if os.path.exists(dst):
-                os.remove(dst)
-            shutil.move(src, dst)
-        elif low.endswith(".mp3"):
-            os.remove(src)
-        else:
-            shutil.move(src, os.path.join(target, f))
-    if os.path.isdir(found) and os.listdir(found) == []:
-        try:
-            os.rmdir(found)
-        except Exception:
-            pass
-    if found and (found.rstrip("/") + "/").startswith(staging_base.rstrip("/") + "/"):
-        _sudo_chown(target)   # 从轻解析暂存目录搬来的文件归 root，统一交回本人
-    rel = os.path.join("抖音", date_str, final_dir)
-    d = os.path.join(MEDIA, rel)
-    is_图文 = (not moved_video) and any(f.lower().endswith((".jpg", ".jpeg", ".png")) for f in os.listdir(d))
-    gen_thumb(d, final_dir, is_video=not is_图文)
-    return rel, title, "抖音", author
-
-
-def _lite_leftovers_to_trash(date_str=None):
-    """轻解析 auto_save 写到 MEDIA/<日期>/<标题>/（没有「平台」这一层）的残留：
-    属主是 lite.parser、库里没引用 → 移到回收目录（绝不 rm）。返回处理条数。"""
-    n = 0
-    try:
-        import pwd
-        from db import get_paths_in_dir
-        from utils import trash_duplicate
-        dstr = date_str or today()
-        root = os.path.join(MEDIA, dstr)
-        if not os.path.isdir(root):
-            return 0
-        refs = get_paths_in_dir(dstr)
-        for name in os.listdir(root):
-            full = os.path.join(root, name)
-            if not os.path.isdir(full):
-                continue
-            try:
-                own = pwd.getpwuid(os.stat(full).st_uid).pw_name
-            except Exception:
-                continue
-            if own != "lite.parser":
-                continue
-            # 库里有任何平台的记录指向这个目录就保留
-            if any(r.endswith("/" + name) for r in refs):
-                continue
-            # 只有 emoji/空壳名的不动（用户手动创建的也可能是 lite.parser 属主？）
-            trash_duplicate(full, "轻解析残留", tag=dstr)
-            n += 1
-    except Exception as e:
-        log.warning(f"轻解析残留清理失败: {e}")
-    return n
+        raise RuntimeError("抖音图文直链全部失败") from last_error
+    raise RuntimeError("抖音详情缺少媒体直链")
 
 
 # ── 小红书 ─────────────────────────────────────────────
@@ -1961,35 +1752,11 @@ def download_xiaohongshu(url, *, include_author=False):
 
 
 # ── 微博 ──────────────────────────────────────────────
-def _wb_pid_from_url(u):
-    m = re.search(r"/(?:mw2000|large|orj\d+|original)/([a-zA-Z0-9]+)\.", u)
-    return m.group(1) if m else None
-
-
 def download_weibo(url):
-    """微博链接下载"""
-    real = url
-    if "t.cn" in url or "/short/" in url:
-        try:
-            real = _OPENER.open(urllib.request.Request(url, headers={"User-Agent": UA_I}), timeout=15).geturl()
-        except Exception:
-            real = url
-    enc = urllib.parse.quote(real, safe="")
-    api = f"{LITE_PARSER_URL}/video/share/url/parse?url={enc}"
-    last_err = None
-    d = None
-    for attempt in range(2):
-        try:
-            d = json.loads(fetch(api, timeout=60).decode("utf-8", "ignore"))
-            break
-        except Exception as e:
-            last_err = e
-            time.sleep(3)
-    if d is None:
-        raise RuntimeError(f"轻解析微博接口两次失败: {last_err}")
-    if d.get("code") != 200:
-        raise RuntimeError(f"轻解析微博失败: {d.get('msg','?')}")
-    data = d.get("data") or {}
+    """微博原生下载，实况优先使用同一份详情中的视频地址。"""
+    import weibo_parse
+    import weibo_live
+    data = weibo_parse.parse(url)
     raw_title = (data.get("title") or "").strip()
     title = clean_title(raw_title) or "微博"
     author = (data.get("author") or {}).get("name") or "微博用户"
@@ -2005,77 +1772,43 @@ def download_weibo(url):
 
     saved_video = False
     if video_url:
-        try:
-            r = _OPENER.open(urllib.request.Request(video_url, headers={
-                "User-Agent": UA_I, "Referer": "https://weibo.com/",
-            }), timeout=120)
+        for candidate in [video_url, *data.get('video_fallbacks', [])]:
+            try:
+                blob = weibo_parse.fetch_media(candidate, video=True)
+            except Exception:
+                continue
             with open(os.path.join(base, f"{title}.mp4"), "xb") as f:
-                f.write(r.read())
+                f.write(blob)
             saved_video = True
-        except Exception as e:
-            WARN.append(f"微博视频下载失败: {str(e)[:80]}")
+            break
+        if not saved_video:
+            WARN.append('微博主视频下载失败')
 
     saved_n = 0
-    # 实况图取流：轻解析返回的 images[].live_photo_url 恒为空，
-    # 改走微博 status 接口（weibo_live.py：游客 cookie → mix_media_info[].video）。
-    live_map = {}   # pic_id -> 实况视频 url
-    if images and not saved_video:
-        try:
-            from weibo_live import live_pics
-            for _p in live_pics(real):
-                if _p.get("video"):
-                    live_map[_p["pic_id"]] = _p["video"]
-        except Exception as e:
-            log.warning(f"微博实况取流失败: {str(e)[:100]}")
-
-    if not saved_video and images:
+    if not saved_video:
         for idx, im in enumerate(images, 1):
-            short_url = im.get("url") or ""
-            live_url = im.get("live_photo_url") or ""
-            pid = _wb_pid_from_url(short_url)
-            # 直接下原始 URL（large/mw2000 会保留动图），再按文件头决定扩展名。
-            # 以前写死 /original/*.jpg → 动图被转成静图。
-            orig_url = f"https://wx1.sinaimg.cn/original/{pid}.jpg" if pid else short_url
-            blob = None
-            for cand in (short_url, orig_url):
-                if not cand:
-                    continue
+            blob, ext = weibo_parse.fetch_image(im)
+            if not blob:
+                WARN.append(f'微博第 {idx} 张图片下载失败')
+                continue
+            img_path = os.path.join(base, f"{title}_{idx}{ext}")
+            with open(img_path, 'xb') as f:
+                f.write(blob)
+            saved_n += 1
+            live_url = im.get('live_photo_url')
+            if live_url or im.get('type') == 'livephoto':
                 try:
-                    r = _OPENER.open(urllib.request.Request(cand, headers={
-                        "User-Agent": UA_I, "Referer": "https://weibo.com/",
-                    }), timeout=60)
-                    b = r.read()
-                    if b and len(b) > 1000:
-                        blob = b
-                        break
-                except Exception:
-                    continue
-            if blob:
-                if blob[:4] == b"GIF8":
-                    _ext = ".gif"
-                elif blob[:8] == b"\x89PNG\r\n\x1a\n":
-                    _ext = ".png"
-                elif blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
-                    _ext = ".webp"
-                else:
-                    _ext = ".jpg"
-                img_path = os.path.join(base, f"{title}_{idx}{_ext}")
-                with open(img_path, "xb") as f:
-                    f.write(blob)
-                saved_n += 1
-                # 实况图：下配套视频 → mp4/mov 转同名 .mov（iPhone Live Photo 配对）
-                live_v = live_map.get(pid or "") or live_url
-                if live_v:
-                    try:
-                        from weibo_live import download_pic
-                        from utils import make_live_photo
-                        tmp_mov = os.path.join(base, f".live_{idx}.mov")
-                        ok = (download_pic(real, tmp_mov, pid=pid) if pid
-                              else download_pic(real, tmp_mov, idx=idx - 1))
-                        if ok:
-                            make_live_photo(img_path, tmp_mov)
-                    except Exception as e:
-                        WARN.append(f"微博实况视频失败: {str(e)[:60]}")
+                    from utils import make_live_photo
+                    tmp_mov = os.path.join(base, f'.live_{idx}.mov')
+                    ok = live_url and weibo_live.download_video(live_url, tmp_mov)
+                    if not ok:
+                        ok = weibo_live.download_pic(data['mid'], tmp_mov, pid=im.get('pid'), idx=idx - 1)
+                    if ok:
+                        make_live_photo(img_path, tmp_mov)
+                    else:
+                        WARN.append(f'微博第 {idx} 张实况视频下载失败')
+                except Exception as exc:
+                    WARN.append(f'微博第 {idx} 张实况视频失败 {type(exc).__name__}')
 
     if not saved_video and saved_n == 0:
         try:
@@ -2085,36 +1818,6 @@ def download_weibo(url):
         raise RuntimeError("微博媒体下载全部失败(原图+压缩图都拿不到)")
 
     rel = os.path.join("微博", date_str, final_dir)
-
-    # 清理 lite.parser 残留孤儿目录（必须在 rel 赋值之后）
-    try:
-        import pwd as _pwd
-        date_dir = os.path.dirname(rel)
-        full_date = os.path.join(MEDIA, date_dir)
-        if os.path.isdir(full_date):
-            from db import get_paths_in_dir
-            refs = get_paths_in_dir(date_dir)
-            for sibling in os.listdir(full_date):
-                if sibling == title or sibling == os.path.basename(rel):
-                    continue
-                full = os.path.join(full_date, sibling)
-                if not os.path.isdir(full):
-                    continue
-                try:
-                    own = _pwd.getpwuid(os.stat(full).st_uid).pw_name
-                except Exception:
-                    continue
-                if own != "lite.parser" or "#" not in sibling:
-                    continue
-                sib_rel = os.path.join(date_dir, sibling)
-                if sib_rel in refs:
-                    continue
-                try:
-                    shutil.rmtree(full)
-                except Exception:
-                    pass
-    except Exception:
-        pass
 
     gen_thumb(base, title, is_video=saved_video)
     return rel, title, "微博", author
@@ -2951,74 +2654,18 @@ def parse_xhs_profile(url: str) -> List[str]:
 
 
 def _douyin_pw_cookies() -> List[dict]:
-    """读取已登录抖音 cookie（优先 douyin_cookie.txt，其次轻解析 custom_cookies）转为 Playwright cookie 列表。"""
-    raw = ""
-    fp = os.path.expanduser("~/.hermes/workspace/douyin_cookie.txt")
-    if os.path.isfile(fp):
-        raw = open(fp, encoding="utf-8").read().strip()
-    if "sessionid=" not in raw:
-        try:
-            cfg = json.load(open("/vol1/@appdata/lite.parser/app_config.json", encoding="utf-8"))
-            raw = ((cfg.get("custom_cookies") or {}).get("douyin") or "").strip()
-        except Exception:
-            raw = ""
-    out, seen = [], set()
-    for part in raw.split(";"):
-        if "=" not in part:
-            continue
-        k, v = part.split("=", 1)
-        k, v = k.strip(), v.strip()
-        if not k or k in seen:
-            continue
-        seen.add(k)
-        out.append({"name": k, "value": v, "domain": ".douyin.com", "path": "/"})
-    return out
+    """将宿主机登录态转成主页浏览器使用的格式。"""
+    return [{"name": k, "value": v, "domain": ".douyin.com", "path": "/"}
+            for k, v in _dy_web_parse_cookie(_dy_web_cookie_raw()).items()]
 
 
 _DY_WEB_SALT = "A96D855A08C0A9707F8BEF0D9A527E4E"
 _DY_WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
-_DY_WEB_BASE_PARAMS = {
-    "device_platform": "webapp", "aid": "6383", "channel": "channel_pc_web", "pc_client_type": "1",
-    "pc_libra_divert": "Windows", "cookie_enabled": "true", "browser_language": "zh-CN",
-    "browser_platform": "Win32", "browser_name": "Chrome", "browser_online": "true", "engine_name": "Blink",
-    "os_name": "Windows", "os_version": "10", "device_memory": "8", "platform": "PC", "downlink": "10",
-    "effective_type": "4g", "round_trip_time": "0", "update_version_code": "170400", "whale_cut_token": "",
-    "version_code": "290100", "version_name": "29.1.0", "screen_width": "1707", "screen_height": "1067",
-    "browser_version": "142.0.0.0", "engine_version": "142.0.0.0", "cpu_core_num": "32", "support_h265": "1",
-    "support_dash": "1", "webid": "7574080345697584675", "locate_item_id": "7576282367263807451",
-    "locate_query": "false", "show_live_replay_strategy": "1", "need_time_list": "1", "time_list_query": "0",
-    "publish_video_strategy_type": "2", "from_user_page": "1", "msToken": "",
-}
+_DY_WEB_BASE_PARAMS = douyin_parse.WEB_BASE_PARAMS
 
 
 def _dy_web_cookie_raw() -> str:
-    """读取已登录抖音 cookie 原串（优先 ~/.hermes/workspace/douyin_cookie.txt，其次轻解析 custom_cookies 的 douyin 字段）；去掉换行；没有返回 ""。"""
-    import os
-    p = os.path.expanduser("~/.hermes/workspace/douyin_cookie.txt")
-    try:
-        if os.path.isfile(p):
-            with open(p, "r", encoding="utf-8", errors="ignore") as f:
-                raw = "".join(f.read().splitlines()).strip()
-            if raw:
-                return raw
-    except Exception:
-        pass
-    try:
-        seen = set()
-        parts = []
-        for c in (_douyin_pw_cookies() or []):
-            if not isinstance(c, dict):
-                continue
-            k = str(c.get("name") or "").strip()
-            v = "" if c.get("value") is None else str(c.get("value")).strip()
-            if k and k not in seen:
-                seen.add(k)
-                parts.append(f"{k}={v}")
-        if parts:
-            return "".join("; ".join(parts).splitlines()).strip()
-    except Exception:
-        pass
-    return ""
+    return douyin_parse.read_cookie()
 
 
 def _dy_web_parse_cookie(raw: str) -> dict:
@@ -3034,7 +2681,7 @@ def _dy_web_parse_cookie(raw: str) -> dict:
 
 
 def douyin_web_post_http(sec_uid: str, count: int = None, max_cursor: int = 0):
-    """纯 HTTP 签名请求 aweme/post → 返回 aweme_list（list[dict]）；失败/被拦截/无 cookie 返回 None。"""
+    """签名请求 aweme/post，缺少 Cookie 报错，接口失败或被拦截返回 None。"""
     import time
     import urllib.parse
     import urllib.request
@@ -3101,7 +2748,7 @@ def douyin_web_post_http(sec_uid: str, count: int = None, max_cursor: int = 0):
         items = data.get("aweme_list")
         return items if isinstance(items, list) and items else None
     except Exception as e:
-        log.warning(f"抖音 aweme/post 纯 HTTP 请求失败: {e}")
+        log.warning(f"抖音 aweme/post 纯 HTTP 请求失败: {type(e).__name__}")
         return None
 
 
@@ -3149,8 +2796,10 @@ def parse_douyin_profile(url: str) -> List[str]:
             if _ids:
                 _ids.sort(key=lambda x: int(x), reverse=True)
                 return [f"https://www.douyin.com/video/{i}" for i in _ids[:PROFILE_MAX]]
+    except douyin_parse.CookieError:
+        raise
     except Exception as e:
-        log.warning(f"抖音主页纯 HTTP 失败，退回浏览器解析: {e}")
+        log.warning(f"抖音主页纯 HTTP 失败，退回浏览器解析: {type(e).__name__}")
 
     ids: List[str] = []
     net_ids: List[str] = []   # aweme/post 接口返回的（作者本人作品）

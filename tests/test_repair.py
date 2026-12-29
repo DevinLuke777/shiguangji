@@ -62,6 +62,25 @@ def _read_db_rows(db_path: str):
         conn.close()
 
 
+class TestArchivePermissions(unittest.TestCase):
+    def test_no_account_required(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, 'video.mp4')
+            with open(path, 'wb') as f:
+                f.write(b'video')
+            os.chmod(path, 0o600)
+            with (patch('pwd.getpwnam', side_effect=KeyError) as user,
+                  patch('grp.getgrnam', side_effect=KeyError) as group,
+                  patch.object(os, 'lchown') as chown):
+                rm._fix_douyin_permissions(root, owner='', group='')
+                rm._fix_single_entry_best_effort(path, is_dir=False, owner='', group='')
+            user.assert_not_called()
+            group.assert_not_called()
+            chown.assert_not_called()
+            self.assertEqual(os.stat(path).st_mode & 0o660, 0o660)
+
+
 class TestBuildStagingEnv(unittest.TestCase):
     def test_overrides_and_preserves_without_mutating_base(self):
         base = {
@@ -70,7 +89,7 @@ class TestBuildStagingEnv(unittest.TestCase):
             "LOG_DIR": "/prod/logs",
             "QUEUE_FILE": "/prod/media/_queue.json",
             "XHS_COOKIE_FILE": "/etc/xhs.cookie",
-            "LITE_PARSER_URL": "http://127.0.0.1:8086",
+            "WEIBO_PROXY_URL": "http://127.0.0.1:1234",
             "TMPDIR": "/custom/tmp",
         }
         snapshot = dict(base)
@@ -85,7 +104,7 @@ class TestBuildStagingEnv(unittest.TestCase):
         )
         self.assertEqual(env["PATH"], "/usr/bin")
         self.assertEqual(env["XHS_COOKIE_FILE"], "/etc/xhs.cookie")
-        self.assertEqual(env["LITE_PARSER_URL"], "http://127.0.0.1:8086")
+        self.assertEqual(env["WEIBO_PROXY_URL"], "http://127.0.0.1:1234")
         self.assertEqual(env["TMPDIR"], "/custom/tmp")
         self.assertEqual(env["PYTHONUNBUFFERED"], "1")
         self.assertEqual(env["PYTHONIOENCODING"], "utf-8")

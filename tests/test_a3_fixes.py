@@ -158,21 +158,11 @@ class TestPlatformArchiveDirAvoidance(unittest.TestCase):
         with open(existing_file, "wb") as f:
             f.write(b"old-wb")
 
-        api_payload = json.dumps({
-            "code": 200,
-            "data": {
-                "title": title,
-                "author": {"name": "微博博主"},
-                "video_url": "https://cdn.example/wb.mp4",
-                "images": [],
-            },
-        }).encode("utf-8")
-
-        fake_db = types.ModuleType("db")
-        fake_db.get_paths_in_dir = mock.Mock(return_value=set())
-        with mock.patch.dict(sys.modules, {"db": fake_db}), \
-             mock.patch.object(dw, "fetch", return_value=api_payload), \
-             mock.patch.object(dw._OPENER, "open", return_value=_FakeResp(b"new-wb")):
+        status = {"text": title, "user": {"screen_name": "微博博主"},
+                  "page_info": {"type": "video", "media_info": {
+                      "stream_url": "https://cdn.example/wb.mp4"}}}
+        with mock.patch("weibo_parse.get_status", return_value=status), \
+             mock.patch("weibo_parse.fetch_media", return_value=b"new-wb"):
             rel, got_title, plat, author = dw.download_weibo("https://weibo.com/123/AbCdEf")
 
         self.assertEqual(rel, os.path.join("微博", "2026-12-29", f"{title}_2"))

@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """微博实况图（Live Photo）取流。
 
-问题背景：轻解析（lite.parser /video/share/url/parse）返回的
-images[].live_photo_url 恒为空，拿不到实况视频。
-
-可行途径（已实测）：
+下载优先使用移动端详情返回的 pics[].videoSrc，失效时按 pid 刷新地址。
+网页端兜底途径：
   1. 用 genvisitor2 换一对游客 cookie（SUB/SUBP）
   2. GET https://weibo.com/ajax/statuses/show?id=<status_id>  （带 cookie）
   3. 帖子媒体在 data.mix_media_info.items[].data：
@@ -40,7 +38,11 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def _http(url, headers=None, timeout=25):
     req = urllib.request.Request(url, headers=headers or {})
     with _OPENER.open(req, timeout=timeout) as r:
-        return r.read(), r.geturl()
+        body = r.read()
+        length = r.headers.get('Content-Length')
+        if length and len(body) != int(length):
+            raise RuntimeError('微博响应长度不符')
+        return body, r.geturl()
 
 
 # ── 游客 cookie ──────────────────────────────────────────
@@ -229,9 +231,7 @@ def _live_pics_web(url_or_id, nocache=False):
 
 # ── 视频下载 ──────────────────────────────────────────
 def _is_media(blob):
-    return (blob[:8] == b"\x89PNG\r\n\x1a\n" or blob[:2] == b"\xff\xd8"
-            or blob[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free")
-            or blob[:3] == b"GIF")
+    return blob[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free")
 
 
 def download_video(url, dest, timeout=120, min_size=100 * 1024):

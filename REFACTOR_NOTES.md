@@ -64,7 +64,7 @@ vim .env  # 改成你的实际路径
 ```bash
 MEDIA_ROOT=/your/media/path        # 媒体根目录
 DB_PATH=/your/db/media_library.db  # 数据库路径
-LITE_PARSER_URL=http://localhost:8086  # 轻解析服务
+WEIBO_PROXY_URL=  # 微博解析与图片、主视频下载默认直连
 XHS_PYTHON=/your/xhs-venv/bin/python    # 小红书下载器
 XHS_COOKIE_FILE=/your/cookie.txt        # 小红书 cookie
 ```

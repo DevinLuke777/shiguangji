@@ -41,7 +41,6 @@ def _bootstrap_modules(workdir):
     cfg.XHS_PYTHON = ""
     cfg.XHS_DIR = ""
     cfg.XHS_COOKIE_FILE = ""
-    cfg.LITE_PARSER_URL = "http://127.0.0.1:8086"
     cfg.PROXY_URL = ""
     cfg.UA_MOBILE = "TestUA-Mobile"
     cfg.UA_DESKTOP = "TestUA-Desktop"

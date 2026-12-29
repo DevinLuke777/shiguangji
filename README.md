@@ -3,7 +3,7 @@
 自托管**内容收藏库**：把社交平台（小红书/抖音/微博/TikTok/X）的图文视频下载后自动归档，网页浏览/播放/搜索，支持作者筛选与双时间排序。
 
 ```
-用户发链接 → 下载（轻解析/备用通道）→ 媒体文件存 NAS + 元数据入库
+用户发链接 → worker 按平台解析并下载 → 媒体文件存 NAS + 元数据入库
 → 网页卡片流浏览 / 视频播放 / 图片灯箱 / 搜索筛选
 ```
 
@@ -74,7 +74,7 @@ gunicorn -w 4 -b 0.0.0.0:8090 app:app --timeout 120
 |---|---|---|
 | `download_worker.py` | 队列工人：下载 → 归档 → 入库 | Python 3 |
 | 哨兵（`while true` 循环跑 `--drain`）或 cron 每分钟跑一次 | 自动触发 | — |
-| 轻解析服务（`localhost:8086`） | 抖音解析 + 落盘 | **需自建**（本仓库不含） |
+| `douyin_parse.py`、`weibo_parse.py` | 抖音和微博作品直连 | 抖音需配置 Cookie，公开微博默认直连 |
 | XHS-Downloader | 小红书图文/视频兜底下载 | **需自建** + 小红书 cookie |
 | 公网入口（可选 Cloudflare Tunnel） | 手机在外面也能提交链接 | — |
 
@@ -84,7 +84,7 @@ worker 的环境变量（都能覆盖脚本里的默认值）：`MEDIA_ROOT`（�
 
 ## 📥 内容入库
 
-媒体目录结构要求：`媒体根目录/平台/日期/标题/文件`（与轻解析下载目录一致）
+媒体目录结构为 `媒体根目录/平台/日期/标题/文件`
 
 ```bash
 # 方式1：扫描目录自动补录（只有平台/标题/日期，无作者）
@@ -102,8 +102,8 @@ python3 gen_thumbs.py
 | 平台 | 元数据源 | 媒体下载 | Live 图 |
 |------|---------|---------|---------|
 | 小红书 | 页面 JSON（title/nickName/avatar/time）| 视频=309 流无水印；图文=XHS-Downloader 无水印原图 | ✅ livePhoto 配对，转 iPhone Live Photo |
-| 抖音 | 轻解析 API（需自建轻解析服务）| 轻解析 | — |
-| 微博 | m.weibo.cn API | original 原图 | ✅ live_photo_url 配对，转 iPhone Live Photo |
+| 抖音 | 抖音作品详情 | 原生直连 | — |
+| 微博 | m.weibo.cn 帖子详情 | 主视频或图集，按文件头保留 GIF | ✅ videoSrc 配对，转 iPhone Live Photo |
 | TikTok | tikwm API | tikwm 无水印 play | — |
 | X/推特 | fxtwitter API | fxtwitter + 代理下载 | — |
 
@@ -132,14 +132,15 @@ exiftool 不可用时降级为只保证同名配对（可用 iOS 快捷指令手
 5. 平台"X"标签显示为「推特」（避免误认关闭按钮）
 6. Docker 内 `MEDIA_ROOT=/media`（挂载点），宿主机脚本用实际路径
 7. `original_url` 不能存空串（UNIQUE 冲突）→ scan 用 `scan://路径` 占位
-8. 本机服务（`localhost:8086` 轻解析）**不能走 http 代理**，否则被劫持返回 502 Bad Gateway → worker 的 `fetch()` 用 `ProxyHandler({})` 直连
+8. 微博解析、主视频和图片默认直连。需要代理时可设置 `WEIBO_PROXY_URL`。实况视频仍由 `weibo_live.py` 直连下载。
 9. 图文条目的图片用 `glob("Download/**/*.png")` 一次即可（递归已含根目录），再拼一次 `Download/*.png` 会导致每张图存两份
 
 ## 📥 网页粘贴自动入库（download_worker.py）
 
 顶部输入框粘链接 → 写 `_queue.json` → 宿主机 worker（哨兵 3 秒轮询 / cron 兜底）处理：
 
-- **抖音**：轻解析服务解析 + 落盘，三重串号防护（清旧 untitled + 时间戳快照认领 + 认领即改名），空标题/同名自动 `_2/_3` 后缀
+- **抖音**使用 `douyin_parse.py` 获取作品详情，worker 直连下载并为同名目录添加 `_2`、`_3` 后缀。
+- **微博**支持帖子链接和跳转到微博的 `t.cn` 短链。优先下载主视频，无主视频时按顺序保存图集和配套实况。`refetch_weibo_gif.py` 使用 `MEDIA_ROOT` 和 `DB_PATH`，旧图默认备份到媒体目录下的 `.weibo-jpg-backup`，可通过 `WEIBO_GIF_BACKUP` 指定备份目录。
 - **小红书视频**：抓页面 → **优先 309 无水印流**（无 309 才退回 XHS-Downloader，最后才用 259）
 - **小红书图文**：XHS-Downloader 取无水印原图（失败降级 sns-webpic 带水印图）
 
@@ -148,6 +149,13 @@ python3 download_worker.py --drain     # 手动跑一次队列
 ```
 
 ## 🗓️ 更新记录
+
+**2026-12-29**（1.9.0）
+- 微博下载脱离轻解析：新增 `weibo_parse.py`（`m.weibo.cn/statuses/show` 取正文/作者/图片/主视频/实况，支持 `t.cn` 和视频页短链解析），`download_weibo`、`ingest.get_meta_weibo`、`refetch_weibo_gif.py` 全部改原生；清理 `LITE_PARSER_URL`、`wm_batch_fix.py` 默认 env、`_lite_leftovers_to_trash` 等残留——**拾光集不再依赖轻解析，可独立运行**
+- `repair_missing.py` 不再硬查 `lite.parser` 属主（需要时可设 `DOUYIN_ARCHIVE_OWNER` / `DOUYIN_ARCHIVE_GROUP`）
+
+**2026-12-29**（1.8.0）
+- 抖音下载脱离轻解析：新增 `douyin_parse.py`（抖音网页详情接口 + 现有网页签名），`download_douyin`、`ingest.get_meta_douyin` 改原生（视频/图文/实况，实况取 `images[].video.play_addr`），去掉等待轻解析落盘的旧逻辑；Cookie 只读本地 `douyin_cookie.txt`
 
 **2026-12-29**（1.7.1）
 - 修复抖音下载目录错配（轻解析异步落盘时按标题匹配目录，配不上就等，超时才兜底）；搜索支持按条目 ID（`9616` / `#9616`）；关注检查间隔改 1 小时（全平台）

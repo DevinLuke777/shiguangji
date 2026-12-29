@@ -13,12 +13,13 @@ import os
 import re
 import subprocess
 import sys
-import urllib.error
 import urllib.request
 import urllib.parse
 from datetime import datetime, timezone, timedelta
 from typing import Optional
-from config import DB_PATH, MEDIA_ROOT, LITE_PARSER_URL, BARK_URL, UA_MOBILE, UA_DESKTOP, PROXY_URL
+import douyin_parse
+from douyin_parse import extract_douyin_id_from_text
+from config import DB_PATH, MEDIA_ROOT, BARK_URL, UA_MOBILE, PROXY_URL
 from db import (get_conn, insert_item, get_item_by_url, get_item_by_fingerprint,
                 get_item_by_content_key, item_exists_by_path, is_path_referenced)
 from utils import (parse_xhs_meta, download_avatar_local, media_fingerprint,
@@ -47,14 +48,6 @@ _EN_MONTHS = {
     "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
     "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
 }
-
-_DY_URL_ID_RE = re.compile(r"/(?:share/)?(?:video|note)/(\d{15,})")
-_DY_19_PATTERNS = (
-    re.compile(r"/(?:share/)?(?:video|note|slides)/(\d{19})(?!\d)"),
-    re.compile(r'\\?"aweme_?[iI]d\\?"\s*:\s*\\?"?(\d{19})(?!\d)'),
-    re.compile(r"\\?/(?:share\\?/)?(?:video|note|slides)\\?/(\d{19})(?!\d)"),
-    re.compile(r"[?&](?:modal_id|aweme_id|item_ids|vid)=(\d{19})(?!\d)"),
-)
 
 
 def ts_to_beijing(ts) -> Optional[str]:
@@ -105,17 +98,6 @@ def douyin_time_from_id(aweme_id) -> Optional[str]:
     if dt < _DOUYIN_MIN_DT or dt > datetime.now(TZ_BEIJING) + timedelta(days=1):
         return None
     return dt.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def extract_douyin_id_from_text(text: str) -> Optional[str]:
-    """从重定向最终 URL 或响应 HTML 中提取 19 位 aweme_id"""
-    if not text or not isinstance(text, str):
-        return None
-    for rx in _DY_19_PATTERNS:
-        m = rx.search(text)
-        if m:
-            return m.group(1)
-    return None
 
 
 def parse_fxtwitter_time(created_at) -> Optional[str]:
@@ -189,93 +171,34 @@ def get_meta_xiaohongshu(url: str) -> dict:
     }
 
 
-def _resolve_douyin_post_time(url: str) -> Optional[str]:
-    """从抖音链接（或 v.douyin.com 短链重定向目标/HTML）提取 aweme_id 并解算 post_time"""
-    if not url or not isinstance(url, str):
-        return None
-    try:
-        m = _DY_URL_ID_RE.search(url)
-        if m:
-            return douyin_time_from_id(m.group(1))
-
-        u = ("https:" + url) if url.startswith("//") else url
-        host = (urllib.parse.urlparse(u).hostname or "").lower()
-        if host != "v.douyin.com":
-            return None
-
-        req = urllib.request.Request(u, headers={"User-Agent": UA_MOBILE or UA_DESKTOP})
-        final_url = ""
-        html = ""
-        try:
-            resp = urllib.request.urlopen(req, timeout=10)
-            try:
-                final_url = resp.geturl() if hasattr(resp, "geturl") else getattr(resp, "url", "")
-                aweme_id = (
-                    extract_douyin_id_from_text(final_url)
-                    or extract_douyin_id_from_text(urllib.parse.unquote(final_url or ""))
-                )
-                if aweme_id:
-                    return douyin_time_from_id(aweme_id)
-                raw = resp.read()
-                if isinstance(raw, (bytes, bytearray)):
-                    html = raw.decode("utf-8", "ignore")
-                elif isinstance(raw, str):
-                    html = raw
-            finally:
-                if hasattr(resp, "close"):
-                    resp.close()
-        except urllib.error.HTTPError as e:
-            final_url = e.geturl() or ""
-            aweme_id = (
-                extract_douyin_id_from_text(final_url)
-                or extract_douyin_id_from_text(urllib.parse.unquote(final_url))
-            )
-            if aweme_id:
-                return douyin_time_from_id(aweme_id)
-            try:
-                html = e.read().decode("utf-8", "ignore")
-            except Exception:
-                html = ""
-
-        aweme_id = extract_douyin_id_from_text(html)
-        return douyin_time_from_id(aweme_id) if aweme_id else None
-    except Exception:
-        return None
-
-
 def get_meta_douyin(url: str) -> dict:
-    """抖音：走轻解析 API 拿 title/author，并从作品 ID 解算 post_time"""
+    """与下载共用作品详情，元数据请求失败时仍从作品 ID 解算发布时间。"""
     res = {}
+    item_id = None
     try:
-        enc = urllib.parse.quote(url, safe="")
-        api = f"{LITE_PARSER_URL}/video/share/url/parse?url={enc}"
-        d = json.loads(fetch(api, timeout=30))
-        data = d.get("data") or {}
-        author = (data.get("author") or {}).get("name")
-        avatar = (data.get("author") or {}).get("avatar")
-        res = {"title": data.get("title"), "author_name": author, "author_avatar": avatar}
-    except Exception:
-        res = {}
+        item_id = douyin_parse.resolve_id(url)
+        data = douyin_parse.get_detail(item_id)
+        author = data.get("author") or {}
+        res = {"title": data.get("title"), "author_name": author.get("name"),
+               "author_avatar": author.get("avatar")}
+    except douyin_parse.CookieError as exc:
+        log.warning(str(exc))
+    except Exception as exc:
+        log.warning(f"抖音元数据获取失败: {type(exc).__name__}")
 
-    post_time = _resolve_douyin_post_time(url)
+    post_time = douyin_time_from_id(item_id)
     if post_time:
         res["post_time"] = post_time
     return res
 
 
 def get_meta_weibo(url: str) -> dict:
-    """微博：m.weibo.cn API"""
-    m = re.search(r"weibo\.com/\d+/(\w+)", url)
-    if not m:
-        return {}
+    """与下载共享短链展开和微博详情请求。"""
+    import weibo_parse
     try:
-        api = f"https://m.weibo.cn/statuses/show?id={m.group(1)}"
-        txt = fetch(api, timeout=20, referer="https://m.weibo.cn/",
-                    extra_headers={"X-Requested-With": "XMLHttpRequest"})
-        d = json.loads(txt)
-        data = d.get("data") or {}
+        data = weibo_parse.get_status(url)
         user = data.get("user") or {}
-        text = re.sub(r"<[^>]+>", "", data.get("text", ""))[:500]
+        text = weibo_parse.text_of(data)[:500]
         post_time = None
         ca = data.get("created_at")
         if ca:

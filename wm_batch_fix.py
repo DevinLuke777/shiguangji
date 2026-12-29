@@ -85,7 +85,6 @@ def main():
     env.setdefault("MEDIA_ROOT", "/vol1/1000/拾光集")
     env.setdefault("DB_PATH", "/vol1/1000/Docker/shiguangji/media_library.db")
     env.setdefault("PROXY_URL", "http://127.0.0.1:2080")
-    env.setdefault("LITE_PARSER_URL", "http://127.0.0.1:8086")
 
     todo = [i for i in hits if str(i) not in done]
     log(f"总命中 {len(hits)}，已处理 {len(done)}，待处理 {len(todo)}")

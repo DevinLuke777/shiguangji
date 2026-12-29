@@ -47,8 +47,9 @@ MEDIA_EXT = VIDEO_EXT + IMAGE_EXT
 DEFAULT_SLEEP_SEC = 4.0
 DOWNLOAD_TIMEOUT_SEC = 600
 
-DOUYIN_OWNER = "lite.parser"
-DOUYIN_GROUP = "Users"
+# 默认沿用落盘文件的属主和组。旧 NAS 可显式指定需要归属的系统账号。
+DOUYIN_OWNER = os.environ.get('DOUYIN_ARCHIVE_OWNER', '')
+DOUYIN_GROUP = os.environ.get('DOUYIN_ARCHIVE_GROUP', '')
 
 _PLACEHOLDER_AUTHORS = frozenset({
     "未知作者",
@@ -582,19 +583,20 @@ def _fix_douyin_permissions(
     owner: str = DOUYIN_OWNER,
     group: str = DOUYIN_GROUP,
 ) -> None:
-    """递归设置抖音落盘目录/文件属主为 lite.parser:Users 并添加 u+rwX,g+rwX 权限。"""
+    """递归添加 u+rwX,g+rwX 权限，仅在指定归档账号或组时调整归属。"""
     import grp
     import pwd
 
     try:
-        uid = pwd.getpwnam(owner).pw_uid
-        gid = grp.getgrnam(group).gr_gid
+        uid = pwd.getpwnam(owner).pw_uid if owner else -1
+        gid = grp.getgrnam(group).gr_gid if group else -1
     except KeyError as exc:
         raise RuntimeError(f"系统不存在用户或用户组 {owner}:{group}: {exc}") from exc
 
     def _fix_entry(entry_path: str, *, is_dir: bool) -> None:
         st = os.lstat(entry_path)
-        os.lchown(entry_path, uid, gid)
+        if owner or group:
+            os.lchown(entry_path, uid, gid)
         if not stat.S_ISLNK(st.st_mode):
             _apply_ug_rwX(entry_path, is_dir=is_dir)
 
@@ -629,10 +631,11 @@ def _fix_single_entry_best_effort(
         import grp
         import pwd
 
-        uid = pwd.getpwnam(owner).pw_uid
-        gid = grp.getgrnam(group).gr_gid
+        uid = pwd.getpwnam(owner).pw_uid if owner else -1
+        gid = grp.getgrnam(group).gr_gid if group else -1
         st = os.lstat(entry_path)
-        os.lchown(entry_path, uid, gid)
+        if owner or group:
+            os.lchown(entry_path, uid, gid)
         if not stat.S_ISLNK(st.st_mode):
             _apply_ug_rwX(entry_path, is_dir=is_dir)
     except Exception:

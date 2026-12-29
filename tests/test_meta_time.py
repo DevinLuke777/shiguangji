@@ -32,6 +32,23 @@ import ingest
 TZ_BJ = timezone(timedelta(hours=8))
 
 
+class TestWeiboMetadata(unittest.TestCase):
+    def test_weibo_time_and_limits(self):
+        status = {'text': '<b>正文</b>&amp;' + 'x' * 510,
+                  'created_at': 'Fri Jun 09 20:17:12 +0800 2023',
+                  'user': {'screen_name': '作者', 'avatar_large': 'avatar'}}
+        with mock.patch('weibo_parse.get_status', return_value=status) as show:
+            data = ingest.get_meta_weibo('https://t.cn/sample')
+        show.assert_called_once_with('https://t.cn/sample')
+        self.assertEqual(data, {'title': '正文&' + 'x' * 47, 'content': '正文&' + 'x' * 497,
+                                'author_name': '作者', 'author_avatar': 'avatar',
+                                'post_time': '2023-06-09 20:17:12'})
+
+    def test_weibo_error_returns_empty(self):
+        with mock.patch('weibo_parse.get_status', side_effect=TimeoutError):
+            self.assertEqual(ingest.get_meta_weibo('https://t.cn/sample'), {})
+
+
 class TestPureTimeFunctions(unittest.TestCase):
     def test_ts_to_beijing_valid(self):
         self.assertEqual(ingest.ts_to_beijing(1792587591), "2026-10-21 20:59:51")
@@ -181,17 +198,15 @@ class TestPureTimeFunctions(unittest.TestCase):
 
 class TestPlatformMetaHandlers(unittest.TestCase):
     def test_get_meta_douyin_direct_urls(self):
-        api_json = json.dumps({
-            "data": {"title": "抖音作品", "author": {"name": "作者A", "avatar": "https://a.example/1.jpg"}}
-        })
+        detail = {"title": "抖音作品", "author": {"name": "作者A", "avatar": "https://a.example/1.jpg"}}
         urls = [
             "https://www.douyin.com/video/7699105080172095931",
             "https://www.douyin.com/note/7699105080172095931",
             "https://www.iesdouyin.com/share/video/7699105080172095931/?region=CN",
             "https://www.iesdouyin.com/share/note/7699105080172095931/",
         ]
-        with mock.patch.object(ingest, "fetch", return_value=api_json), \
-             mock.patch("urllib.request.urlopen") as m_urlopen:
+        with mock.patch.object(ingest.douyin_parse, "get_detail", return_value=detail), \
+             mock.patch.object(ingest.douyin_parse._PUBLIC, "open") as m_urlopen:
             for u in urls:
                 with self.subTest(url=u):
                     meta = ingest.get_meta_douyin(u)
@@ -201,14 +216,14 @@ class TestPlatformMetaHandlers(unittest.TestCase):
             m_urlopen.assert_not_called()
 
     def test_get_meta_douyin_short_url_redirect_and_html_fallback(self):
-        api_json = json.dumps({"data": {"title": "短链作品", "author": {"name": "作者B"}}})
+        detail = {"title": "短链作品", "author": {"name": "作者B"}}
 
         # 1) 重定向最终 URL 含 19 位 ID
         resp_redirect = mock.MagicMock()
         resp_redirect.geturl.return_value = "https://www.iesdouyin.com/share/video/7699105080172095931/"
         resp_redirect.read.return_value = b""
-        with mock.patch.object(ingest, "fetch", return_value=api_json), \
-             mock.patch("urllib.request.urlopen", return_value=resp_redirect):
+        with mock.patch.object(ingest.douyin_parse, "get_detail", return_value=detail), \
+             mock.patch.object(ingest.douyin_parse._PUBLIC, "open", return_value=resp_redirect):
             meta = ingest.get_meta_douyin("https://v.douyin.com/iYabcde/")
             self.assertEqual(meta["title"], "短链作品")
             self.assertEqual(meta["post_time"], "2026-10-21 20:59:51")
@@ -217,16 +232,16 @@ class TestPlatformMetaHandlers(unittest.TestCase):
         resp_html = mock.MagicMock()
         resp_html.geturl.return_value = "https://www.douyin.com/ page"
         resp_html.read.return_value = b'<script>{"aweme_id":"7699105080172095931"}</script>'
-        with mock.patch.object(ingest, "fetch", return_value=api_json), \
-             mock.patch("urllib.request.urlopen", return_value=resp_html):
+        with mock.patch.object(ingest.douyin_parse, "get_detail", return_value=detail), \
+             mock.patch.object(ingest.douyin_parse._PUBLIC, "open", return_value=resp_html):
             meta2 = ingest.get_meta_douyin("https://v.douyin.com/iYfgHij/")
             self.assertEqual(meta2["post_time"], "2026-10-21 20:59:51")
 
-        # 3) 短链重定向失败时静默返回原 dict
-        with mock.patch.object(ingest, "fetch", return_value=api_json), \
-             mock.patch("urllib.request.urlopen", side_effect=OSError("timeout")):
-            meta3 = ingest.get_meta_douyin("https://v.douyin.com/iYfail/")
-            self.assertEqual(meta3, {"title": "短链作品", "author_name": "作者B", "author_avatar": None})
+        # 3) 短链展开失败，没有作品 ID 时不请求详情
+        with mock.patch.object(ingest.douyin_parse, "get_detail") as fetch_detail, \
+             mock.patch.object(ingest.douyin_parse._PUBLIC, "open", side_effect=OSError("timeout")):
+            self.assertEqual(ingest.get_meta_douyin("https://v.douyin.com/iYfail/"), {})
+            fetch_detail.assert_not_called()
 
     def test_get_meta_x_fxtwitter(self):
         payload = json.dumps({

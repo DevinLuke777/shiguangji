@@ -1,107 +1,70 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""重下微博图片，按文件头保留动图（.gif）。
-用法: python3 refetch_weibo_gif.py <item_id> [...]
-旧的 <title>_N.jpg 会先移到备份目录，再重新下载。
+"""重下微博图片，按文件头保留动图。用法 python3 refetch_weibo_gif.py <item_id> [...]
+
+使用与 worker 相同的 MEDIA_ROOT、DB_PATH。每张新图校验通过后才备份并替换旧图。
 """
-import json
 import os
+from pathlib import Path
+import re
 import shutil
 import sqlite3
 import sys
-import time
-import urllib.parse
-import urllib.request
+import tempfile
 
-MEDIA = "/vol1/1000/拾光集"
-DB = "/vol1/1000/Docker/shiguangji/media_library.db"
-BACKUP = "/vol1/1000/Hermes/备份/weibo-jpg-backup"
-LITE = "http://127.0.0.1:8086"
-PROXY = {"http": "http://127.0.0.1:2080", "https": "http://127.0.0.1:2080"}
-UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
-      "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
-OP = urllib.request.build_opener(urllib.request.ProxyHandler(PROXY))
-IMG_EXT = (".jpg", ".jpeg", ".gif", ".png", ".webp")
+from config import MEDIA_ROOT, DB_PATH
+from weibo_parse import parse, fetch_image
+
+BACKUP = os.environ.get('WEIBO_GIF_BACKUP') or os.path.join(MEDIA_ROOT, '.weibo-jpg-backup')
 
 
-def pid_of(url: str) -> str:
-    return url.rsplit("/", 1)[-1].split(".")[0]
-
-
-def fetch(url: str, ref: str = "https://weibo.com/") -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": ref})
-    return OP.open(req, timeout=90).read()
-
-
-def parse(url: str) -> dict:
-    q = LITE + "/video/share/url/parse?url=" + urllib.parse.quote(url, safe="")
-    last = None
-    for i in range(2):
-        try:
-            d = json.loads(fetch(q).decode("utf-8", "ignore"))
-            if d.get("code") == 200:
-                return d.get("data") or {}
-        except Exception as e:
-            last = e
-            time.sleep(3)
-    print("  解析失败:", last)
-    return {}
-
-
-def sniff(blob: bytes) -> str:
-    if blob[:4] == b"GIF8":
-        return ".gif"
-    if blob[:8] == b"\x89PNG\r\n\x1a\n":
-        return ".png"
-    if blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
-        return ".webp"
-    return ".jpg"
+def refetch(item_id, title, url, rel):
+    base = (Path(MEDIA_ROOT) / rel).resolve()
+    if not base.is_relative_to(Path(MEDIA_ROOT).resolve()) or not base.is_dir():
+        raise ValueError('媒体目录不存在或越界')
+    images = parse(url)['images']
+    print(f'[{item_id}] 共 {len(images)} 张')
+    backup = None
+    for idx, image in enumerate(images, 1):
+        blob, ext = fetch_image(image)
+        if not blob:
+            print(f'  第 {idx} 张下载失败，保留原图')
+            continue
+        # 同名目录可能有 _2 后缀，优先沿用原文件名，避免断开实况配对。
+        matches = [p for p in base.iterdir() if p.is_file() and not p.is_symlink()
+                   and re.search(rf'_{idx}\.(?:jpe?g|gif|png|webp)$', p.name, re.I)]
+        if len(matches) > 1:
+            print(f'  第 {idx} 张有多份本地文件，跳过')
+            continue
+        old = matches[0] if matches else None
+        stem = old.stem if old else f'{Path(title or "微博").name}_{idx}'
+        dst = base / (stem + ext)
+        if old:
+            if not backup:
+                os.makedirs(BACKUP, exist_ok=True)
+                backup = Path(tempfile.mkdtemp(prefix=f'{item_id}_', dir=BACKUP))
+            shutil.copy2(old, backup / old.name)
+        with tempfile.NamedTemporaryFile(dir=base, delete=False) as tmp:
+            tmp.write(blob)
+        os.chmod(tmp.name, 0o644)
+        os.replace(tmp.name, dst)
+        if old and old != dst:
+            old.unlink()
+        print(f'  {dst.name} {len(blob)} B')
 
 
 def main():
-    os.makedirs(BACKUP, exist_ok=True)
-    con = sqlite3.connect(DB)
-    for item_id in [int(x) for x in sys.argv[1:]]:
-        row = con.execute("select title,original_url,local_path from items where id=?", (item_id,)).fetchone()
-        if not row:
-            print(f"[{item_id}] 无此条目")
-            continue
-        title, url, rel = row
-        base = os.path.join(MEDIA, rel)
-        os.makedirs(base, exist_ok=True)
-        # 旧图挪去备份
-        for f in os.listdir(base):
-            if f.lower().endswith(IMG_EXT) and not f.startswith("_thumb"):
-                dst = os.path.join(BACKUP, f"{item_id}_{f}")
-                try:
-                    shutil.move(os.path.join(base, f), dst)
-                except Exception as e:
-                    print("  移动失败", f, e)
-        data = parse(url)
-        images = data.get("images") or []
-        print(f"[{item_id}] {title[:18]} 共 {len(images)} 张")
-        for idx, im in enumerate(images, 1):
-            short = im.get("url") or ""
-            pid = pid_of(short) if short else ""
-            cands = [short, f"https://wx1.sinaimg.cn/original/{pid}.jpg" if pid else ""]
-            for cand in cands:
-                if not cand:
-                    continue
-                try:
-                    blob = fetch(cand)
-                except Exception:
-                    continue
-                if len(blob) < 1000:
-                    continue
-                ext = sniff(blob)
-                dst = os.path.join(base, f"{title}_{idx}{ext}")
-                with open(dst, "wb") as f:
-                    f.write(blob)
-                os.chmod(dst, 0o644)
-                print(f"    {os.path.basename(dst)} {len(blob)//1024}KB {ext}")
-                break
-    con.close()
+    with sqlite3.connect(Path(DB_PATH).resolve().as_uri() + '?mode=ro', uri=True) as con:
+        for item_id in map(int, sys.argv[1:]):
+            row = con.execute('SELECT title,original_url,local_path FROM items WHERE id=? AND platform=?',
+                              (item_id, '微博')).fetchone()
+            if not row:
+                print(f'[{item_id}] 无此微博条目')
+                continue
+            try:
+                refetch(item_id, *row)
+            except Exception as exc:
+                print(f'[{item_id}] 重抓失败 {type(exc).__name__}')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
