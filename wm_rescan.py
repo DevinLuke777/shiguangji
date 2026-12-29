@@ -27,7 +27,7 @@ if SCRIPT_DIR not in sys.path:
 import wm_detect  # noqa: E402
 
 DEFAULT_DB = "/vol1/1000/Docker/shiguangji/media_library.db"
-DEFAULT_MEDIA_ROOT = "/vol1/1000/Downloads/拾光集"
+DEFAULT_MEDIA_ROOT = "/vol1/1000/拾光集"
 DEFAULT_STATE = "~/.hermes/shiguangji-wmscan/wm_rescan_20261226.json"
 DEFAULT_PLATFORM = "小红书"
 DEFAULT_TYPES = "video,image"

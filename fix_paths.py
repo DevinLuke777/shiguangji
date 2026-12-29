@@ -25,7 +25,7 @@ import sqlite3
 import sys
 
 DB = os.environ.get("DB_PATH", "/vol1/1000/Docker/shiguangji/media_library.db")
-MEDIA = os.environ.get("MEDIA_ROOT", "/vol1/1000/Downloads/拾光集")
+MEDIA = os.environ.get("MEDIA_ROOT", "/vol1/1000/拾光集")
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif")
 VID_EXT = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
 THUMB = "_thumb.jpg"

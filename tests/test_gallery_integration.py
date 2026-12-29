@@ -570,15 +570,14 @@ class TestGalleryIntegration(unittest.TestCase):
                     f.write(_make_valid_png(i, 9, 9))
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        with mock.patch("subprocess.run", side_effect=fake_subprocess):
+        with mock.patch("subprocess.run", side_effect=fake_subprocess) as mock_run:
             with self.assertRaises(RuntimeError):
                 we.download_xiaohongshu("https://xhslink.com/demo")
 
         self.assertEqual(self.thumb_calls, [])
         self.assertFalse(os.path.exists(self._target_dir(title)))
-        self.assertEqual(len(created_work_dirs), 1)
-        for wd in created_work_dirs:
-            self.assertFalse(os.path.exists(wd))
+        mock_run.assert_not_called()
+        self.assertEqual(created_work_dirs, [])
 
     def test_live_photos_beyond_20_paired_and_unindexed_or_html_live_rejected(self):
         title = "二十五张含实况"
@@ -650,10 +649,27 @@ class TestGalleryIntegration(unittest.TestCase):
         self._wire_download_entry(html)
         self._set_we_attr("fetch", lambda url, **kw: _make_valid_png(1, 2, 3))
 
-        with self.assertRaises(FileExistsError):
-            we.download_xiaohongshu("https://xhslink.com/demo")
+        rel, _, _, _ = we.download_xiaohongshu("https://xhslink.com/demo")
 
-        self.assertEqual(self.thumb_calls, [])
+        alt_dir = self._target_dir(f"{title}_2")
+        self.assertEqual(rel, os.path.relpath(alt_dir, self.media_dir))
+        self.assertEqual(self.thumb_calls, [(alt_dir, title, False)])
+        self.assertTrue(os.path.isfile(os.path.join(alt_dir, f"{title}_1.png")))
+        self.assertTrue(os.path.isfile(os.path.join(alt_dir, f"{title}_2.png")))
+        self.assertEqual(os.listdir(target_dir), [f"{title}_1.png"])
+        with open(existing_file, "rb") as f:
+            self.assertEqual(f.read(), b"precious-existing-media")
+
+        # Direct _commit_staged_gallery onto an existing directory must still refuse to overwrite.
+        stage_direct = tempfile.mkdtemp(prefix="xhs_direct_commit_")
+        try:
+            for idx in (1, 2):
+                with open(os.path.join(stage_direct, f"{title}_{idx}.png"), "wb") as f:
+                    f.write(_make_valid_png(idx, 2, 3))
+            with self.assertRaises(FileExistsError):
+                we._commit_staged_gallery(stage_direct, target_dir, title, image_list)
+        finally:
+            shutil.rmtree(stage_direct, ignore_errors=True)
         self.assertEqual(os.listdir(target_dir), [f"{title}_1.png"])
         with open(existing_file, "rb") as f:
             self.assertEqual(f.read(), b"precious-existing-media")

@@ -82,7 +82,7 @@ def main():
     env = dict(os.environ)
     env.setdefault("HTTPS_PROXY", "http://127.0.0.1:2080")
     env.setdefault("HTTP_PROXY", "http://127.0.0.1:2080")
-    env.setdefault("MEDIA_ROOT", "/vol1/1000/Downloads/拾光集")
+    env.setdefault("MEDIA_ROOT", "/vol1/1000/拾光集")
     env.setdefault("DB_PATH", "/vol1/1000/Docker/shiguangji/media_library.db")
     env.setdefault("PROXY_URL", "http://127.0.0.1:2080")
     env.setdefault("LITE_PARSER_URL", "http://127.0.0.1:8086")

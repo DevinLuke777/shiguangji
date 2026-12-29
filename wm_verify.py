@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 APP = Path('/vol1/1000/Docker/shiguangji')
-MEDIA = Path('/vol1/1000/Downloads/拾光集')
+MEDIA = Path('/vol1/1000/拾光集')
 DB = Path('/vol1/1000/Docker/shiguangji/media_library.db')
 STATE = Path('/home/16675244747/.hermes/shiguangji-wmscan')
 CAND = MEDIA / '.wm-recheck'

@@ -9,14 +9,14 @@ import time
 from pathlib import Path
 
 APP = Path('/vol1/1000/Docker/shiguangji')
-MEDIA = Path(os.environ.get('MEDIA_ROOT', '/vol1/1000/Downloads/拾光集'))
+MEDIA = Path(os.environ.get('MEDIA_ROOT', '/vol1/1000/拾光集'))
 STATE = Path(os.environ.get('WM_STATE_DIR', '/home/16675244747/.hermes/shiguangji-wmscan'))
 REDOWN = STATE / 'redownload.json'
 sys.path.insert(0, str(APP))
 
 
 def run_once():
-    with (MEDIA / '.queue.lock').open('a') as lock:
+    with (MEDIA / '_queue.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

@@ -335,13 +335,14 @@ class HistoryRandomTestCase(unittest.TestCase):
             [
                 ("/", "浏览"),
                 ("/queue", "队列"),
+                ("/follows", "关注"),
                 ("/stats", "统计"),
                 ("/?mode=manage", "管理"),
                 ("/history", "历史"),
             ],
         )
-        self.assertIn("on", tabs[4][1].split())
-        for idx in range(4):
+        self.assertIn("on", tabs[5][1].split())
+        for idx in range(5):
             self.assertNotIn("on", tabs[idx][1].split())
 
         # 构造封面、首图、空占位三种缩略图场景

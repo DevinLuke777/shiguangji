@@ -13,7 +13,7 @@ import time
 import urllib.parse
 import urllib.request
 
-MEDIA = "/vol1/1000/Downloads/拾光集"
+MEDIA = "/vol1/1000/拾光集"
 DB = "/vol1/1000/Docker/shiguangji/media_library.db"
 BACKUP = "/vol1/1000/Hermes/备份/weibo-jpg-backup"
 LITE = "http://127.0.0.1:8086"

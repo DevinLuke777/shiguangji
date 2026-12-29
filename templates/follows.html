@@ -1,0 +1,702 @@
+{% extends "base.html" %}
+{% block title %}关注 - 拾光集{% endblock %}
+{% block content %}
+{% set plat_order = ['douyin', 'xiaohongshu', 'weibo', 'tiktok', 'x'] %}
+{% set plat_labels = {'douyin': '抖音', 'xiaohongshu': '小红书', 'weibo': '微博', 'tiktok': 'TikTok', 'x': 'X'} %}
+{% set err_msg = request.args.get('err', '').strip() %}
+{% set ok_msg = request.args.get('msg', '').strip() %}
+<style>
+.follows-page{
+  max-width:1120px;
+  margin:0 auto;
+  padding:20px 16px calc(36px + env(safe-area-inset-bottom,0px));
+  min-height:calc(100dvh - 180px);
+}
+.follows-head{
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:10px 12px;
+  margin-bottom:14px;
+}
+.follows-head h1{
+  font-size:26px;
+  font-weight:700;
+  letter-spacing:-.02em;
+  line-height:1.2;
+  color:var(--text);
+  margin-right:auto;
+}
+.fsearch-wrap{
+  position:relative;
+  flex:0 1 240px;
+  min-width:170px;
+}
+.fsearch-ic{
+  position:absolute;
+  left:12px;
+  top:50%;
+  transform:translateY(-50%);
+  width:15px;
+  height:15px;
+  color:var(--sub);
+  pointer-events:none;
+}
+#followSearch{
+  width:100%;
+  height:36px;
+  padding:0 14px 0 34px;
+  border:1px solid transparent;
+  border-radius:999px;
+  background:var(--fill);
+  color:var(--text);
+  font:inherit;
+  font-size:14px;
+  transition:background .18s var(--ease-apple),border-color .18s var(--ease-apple),box-shadow .18s var(--ease-apple);
+}
+#followSearch::placeholder{color:var(--sub)}
+#followSearch:focus{
+  background:var(--card);
+  border-color:var(--accent);
+  outline:none;
+  box-shadow:0 0 0 3px var(--fill);
+}
+.follows-actions{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  flex-shrink:0;
+}
+.f-inline-form{margin:0}
+.fbtn{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:5px;
+  height:36px;
+  padding:0 14px;
+  border:1px solid var(--border);
+  border-radius:999px;
+  background:var(--card);
+  color:var(--text);
+  font:inherit;
+  font-size:14px;
+  font-weight:500;
+  line-height:1;
+  text-decoration:none;
+  white-space:nowrap;
+  cursor:pointer;
+  box-shadow:var(--shadow);
+  transition:border-color .18s var(--ease-apple),filter .15s var(--ease-apple),background .18s var(--ease-apple);
+}
+.fbtn svg{width:15px;height:15px;flex-shrink:0}
+.fbtn-primary{
+  border-color:transparent;
+  background:var(--accent);
+  color:var(--on-accent);
+  font-weight:600;
+}
+.fbtn:active{filter:brightness(.88)}
+@media (hover:hover) and (pointer:fine){
+  .fbtn:not(.fbtn-primary):hover{border-color:var(--accent)}
+  .fbtn-primary:hover{filter:brightness(.94)}
+}
+
+/* 提示条 */
+.follow-alert{
+  padding:10px 14px;
+  border-radius:12px;
+  margin-bottom:14px;
+  font-size:13.5px;
+  line-height:1.5;
+  border:1px solid var(--border);
+  background:var(--card);
+}
+.follow-alert-err{
+  color:var(--danger);
+  border-color:var(--danger);
+  background:color-mix(in srgb,var(--danger) 10%,var(--card));
+}
+.follow-alert-ok{
+  color:var(--accent);
+  border-color:var(--accent);
+  background:color-mix(in srgb,var(--accent) 10%,var(--card));
+}
+
+/* 新增关注折叠面板 */
+.fadd-panel{
+  background:var(--card);
+  border:1px solid var(--bar-line);
+  border-radius:16px;
+  padding:16px;
+  margin-bottom:16px;
+  box-shadow:var(--shadow);
+}
+.fadd-panel[hidden]{display:none}
+.fadd-form{
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  align-items:center;
+}
+.fadd-form input[type="text"]{
+  flex:1 1 260px;
+  min-width:0;
+  height:40px;
+  padding:0 14px;
+  border:1px solid var(--border);
+  border-radius:10px;
+  background:var(--fill);
+  color:var(--text);
+  font:inherit;
+  font-size:14px;
+  transition:background .18s var(--ease-apple),border-color .18s var(--ease-apple),box-shadow .18s var(--ease-apple);
+}
+.fadd-form input[type="text"]::placeholder{color:var(--sub)}
+.fadd-form input[type="text"]:focus{
+  background:var(--card);
+  border-color:var(--accent);
+  outline:none;
+  box-shadow:0 0 0 3px var(--fill);
+}
+.fadd-select-wrap{
+  position:relative;
+  flex:0 1 auto;
+  min-width:0;
+}
+.fadd-form select{
+  height:40px;
+  max-width:100%;
+  padding:0 30px 0 12px;
+  border:1px solid var(--border);
+  border-radius:10px;
+  background:var(--fill);
+  color:var(--text);
+  font:inherit;
+  font-size:13.5px;
+  appearance:none;
+  -webkit-appearance:none;
+  cursor:pointer;
+}
+.fadd-form select:focus{
+  background:var(--card);
+  border-color:var(--accent);
+  outline:none;
+}
+.fadd-form select option,
+.fc-mode-select option{
+  background:var(--card);
+  color:var(--text);
+}
+.fadd-submit{
+  height:40px;
+  padding:0 18px;
+}
+.fadd-note{
+  margin-top:10px;
+  font-size:12.5px;
+  color:var(--sub);
+  line-height:1.5;
+}
+
+/* 平台筛选 chips */
+.fchips{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  margin-bottom:16px;
+  padding:2px 0;
+  overflow-x:auto;
+  -webkit-overflow-scrolling:touch;
+}
+.fchips::-webkit-scrollbar{display:none}
+.fchip{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  height:34px;
+  padding:0 14px;
+  border:1px solid var(--bar-line);
+  border-radius:999px;
+  background:var(--card);
+  color:var(--text);
+  font:inherit;
+  font-size:13.5px;
+  font-weight:500;
+  white-space:nowrap;
+  cursor:pointer;
+  flex:none;
+  user-select:none;
+  box-shadow:var(--shadow);
+  transition:background .18s var(--ease-apple),color .18s var(--ease-apple),border-color .18s var(--ease-apple);
+}
+.fchip.active{
+  background:var(--accent);
+  border-color:var(--accent);
+  color:var(--on-accent);
+  font-weight:600;
+}
+@media (hover:hover) and (pointer:fine){
+  .fchip:not(.active):hover{border-color:var(--accent)}
+}
+
+/* 3 列卡片网格 */
+.follow-grid{
+  display:grid;
+  grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));
+  gap:12px;
+}
+.follow-card{
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  background:var(--card);
+  border:1px solid var(--bar-line);
+  border-radius:16px;
+  padding:14px 16px;
+  box-shadow:var(--shadow);
+  transition:box-shadow .2s var(--ease-apple);
+}
+@media (hover:hover) and (pointer:fine){
+  .follow-card:hover{box-shadow:var(--shadow-md)}
+}
+.follow-card.is-paused .fc-av-wrap,
+.follow-card.is-paused .fc-info{
+  opacity:.68;
+}
+
+/* 卡片第一行：头像 + 名字/平台/签名 + iOS 开关 */
+.fc-top{
+  display:flex;
+  align-items:flex-start;
+  gap:12px;
+}
+.fc-av-wrap{
+  position:relative;
+  width:46px;
+  height:46px;
+  border-radius:50%;
+  background:var(--fill);
+  color:var(--sub);
+  flex-shrink:0;
+  overflow:hidden;
+  display:grid;
+  place-items:center;
+  font-size:17px;
+  font-weight:700;
+  user-select:none;
+}
+.fc-av-fallback{line-height:1}
+.fc-av{
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  border-radius:50%;
+  object-fit:cover;
+  background:var(--card);
+  display:block;
+}
+.fc-info{
+  flex:1;
+  min-width:0;
+  padding-top:1px;
+}
+.fc-name-row{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  min-width:0;
+}
+.fc-name{
+  font-size:15.5px;
+  font-weight:700;
+  line-height:1.3;
+  color:var(--text);
+  text-decoration:none;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  min-width:0;
+}
+@media (hover:hover) and (pointer:fine){
+  .fc-name:hover{color:var(--accent)}
+}
+.fc-plat{
+  display:inline-flex;
+  align-items:center;
+  padding:2px 8px;
+  border-radius:999px;
+  background:var(--fill);
+  color:var(--sub);
+  font-size:12px;
+  font-weight:500;
+  line-height:1.25;
+  flex-shrink:0;
+}
+.fc-bio{
+  margin-top:4px;
+  font-size:13px;
+  line-height:1.45;
+  color:var(--sub);
+  display:-webkit-box;
+  -webkit-line-clamp:2;
+  -webkit-box-orient:vertical;
+  overflow:hidden;
+  word-break:break-word;
+}
+
+/* iOS 风格开关 */
+.fc-toggle-form{
+  margin:0;
+  flex-shrink:0;
+  padding-top:2px;
+}
+.ios-switch{
+  position:relative;
+  display:inline-flex;
+  align-items:center;
+  width:48px;
+  height:28px;
+  padding:2px;
+  border:0;
+  border-radius:999px;
+  background:var(--fill2);
+  cursor:pointer;
+  flex-shrink:0;
+  transition:background-color .2s var(--ease-apple);
+}
+.ios-switch span{
+  display:block;
+  width:24px;
+  height:24px;
+  border-radius:50%;
+  background:var(--on-accent);
+  box-shadow:var(--shadow);
+  transform:translateX(0);
+  transition:transform .2s var(--ease-apple);
+}
+.ios-switch.on{background:var(--accent)}
+.ios-switch.on span{transform:translateX(20px)}
+
+/* 卡片第二行：状态信息 */
+.fc-status{
+  font-size:13px;
+  line-height:1.45;
+  color:var(--sub);
+  font-variant-numeric:tabular-nums;
+  overflow-wrap:anywhere;
+}
+.fc-status.is-failed{color:var(--danger)}
+
+/* 卡片第三行：模式选择 + 删除 */
+.fc-foot{
+  margin-top:auto;
+  padding-top:10px;
+  border-top:1px solid var(--bar-line);
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+}
+.fc-mode-form,
+.fc-del-form{margin:0}
+.fc-mode-form{
+  position:relative;
+  min-width:0;
+  flex:0 1 auto;
+}
+.fc-mode-select{
+  max-width:100%;
+  height:30px;
+  padding:0 26px 0 11px;
+  border:1px solid transparent;
+  border-radius:999px;
+  background:var(--fill);
+  color:var(--text);
+  font:inherit;
+  font-size:12.5px;
+  line-height:1;
+  appearance:none;
+  -webkit-appearance:none;
+  cursor:pointer;
+  text-overflow:ellipsis;
+  transition:border-color .18s var(--ease-apple),background .18s var(--ease-apple);
+}
+.fc-mode-select:focus{
+  border-color:var(--accent);
+  background:var(--card);
+  outline:none;
+}
+.fc-select-caret{
+  position:absolute;
+  right:9px;
+  top:50%;
+  transform:translateY(-50%);
+  width:13px;
+  height:13px;
+  color:var(--sub);
+  pointer-events:none;
+}
+.fc-del-btn{
+  padding:5px 10px;
+  border:0;
+  border-radius:999px;
+  background:transparent;
+  color:var(--danger);
+  font:inherit;
+  font-size:13px;
+  font-weight:500;
+  line-height:1.2;
+  white-space:nowrap;
+  cursor:pointer;
+  transition:background .15s var(--ease-apple);
+}
+.fc-del-btn:active{background:var(--fill)}
+@media (hover:hover) and (pointer:fine){
+  .fc-mode-select:hover{border-color:var(--border)}
+  .fc-del-btn:hover{background:var(--fill)}
+}
+
+/* 空状态 */
+.fc-empty{
+  background:var(--card);
+  border:1px solid var(--bar-line);
+  border-radius:16px;
+  padding:48px 20px;
+  text-align:center;
+  color:var(--sub);
+  font-size:14.5px;
+  line-height:1.6;
+  box-shadow:var(--shadow);
+}
+.fc-empty[hidden]{display:none}
+.fc-empty-btn{
+  margin-top:12px;
+  border:0;
+  background:transparent;
+  color:var(--accent);
+  font:inherit;
+  font-size:14px;
+  font-weight:500;
+  cursor:pointer;
+  padding:6px 12px;
+  border-radius:999px;
+}
+@media (hover:hover) and (pointer:fine){
+  .fc-empty-btn:hover{background:var(--fill)}
+}
+
+@media (max-width:640px){
+  .follows-page{padding-top:16px}
+  .follows-head h1{font-size:23px}
+  .fsearch-wrap{order:3;flex:1 1 100%}
+  .fadd-form select,.fadd-select-wrap,.fadd-submit{width:100%}
+}
+</style>
+
+<main class="follows-page">
+  <header class="follows-head">
+    <h1>关注</h1>
+    <div class="fsearch-wrap">
+      <svg class="fsearch-ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
+      <input id="followSearch" type="search" placeholder="搜索作者 / 简介" autocomplete="off" aria-label="搜索作者或简介">
+    </div>
+    <div class="follows-actions">
+      <a class="fbtn" href="/douyin">抖音</a>
+      <form method="post" action="/follows/check-now" class="f-inline-form">
+        <button type="submit" class="fbtn">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          <span>立即检查</span>
+        </button>
+      </form>
+      <button type="button" id="toggleAddBtn" class="fbtn fbtn-primary" aria-expanded="{{ 'true' if err_msg else 'false' }}" aria-controls="addPanel">＋ 关注</button>
+    </div>
+  </header>
+
+  {% if err_msg %}
+  <div class="follow-alert follow-alert-err" role="alert">{{ err_msg }}</div>
+  {% elif ok_msg == 'requested' %}
+  <div class="follow-alert follow-alert-ok" role="status">已请求立即检查，5 分钟内会开始（稍后刷新看结果）</div>
+  {% endif %}
+
+  <section id="addPanel" class="fadd-panel"{% if not err_msg %} hidden{% endif %} aria-label="新增关注">
+    <form method="post" action="/follows/add" class="fadd-form">
+      <input id="addUrlInput" type="text" name="url" required aria-label="作者主页链接" placeholder="粘贴抖音 / 小红书 / 微博 / TikTok / X 作者主页链接">
+      <div class="fadd-select-wrap">
+        <select name="mode" aria-label="下载模式">
+          <option value="recent20" selected>最近 20 条 + 以后的新作品</option>
+          <option value="new">只下以后的新作品</option>
+          <option value="all">全部（最多 20 条）+ 以后的新作品</option>
+        </select>
+        <svg class="fc-select-caret" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+      </div>
+      <button type="submit" class="fbtn fbtn-primary fadd-submit">添加关注</button>
+    </form>
+    <p class="fadd-note">每 2 小时检查（小红书每 4 小时），只在 7:00–23:00 检查</p>
+  </section>
+
+  <div class="fchips" role="group" aria-label="按平台筛选">
+    <button type="button" class="fchip active" data-platform="" aria-pressed="true">全部</button>
+    {% for p in plat_order %}
+      {% set cnt = follows | selectattr('platform', 'equalto', p) | list | length %}
+      {% if cnt > 0 %}
+      <button type="button" class="fchip" data-platform="{{ p }}" aria-pressed="false">{{ plat_labels[p] }}</button>
+      {% endif %}
+    {% endfor %}
+    {% for p in follows | map(attribute='platform') | unique %}
+      {% if p and p not in plat_order %}
+        {% set cnt = follows | selectattr('platform', 'equalto', p) | list | length %}
+        {% if cnt > 0 %}
+        <button type="button" class="fchip" data-platform="{{ p }}" aria-pressed="false">{{ plat_labels.get(p, p) }}</button>
+        {% endif %}
+      {% endif %}
+    {% endfor %}
+  </div>
+
+  {% if not follows %}
+  <div class="fc-empty">
+    还没有关注的作者，点击右上角「＋ 关注」粘贴作者主页链接开始关注。
+  </div>
+  {% else %}
+  <section class="follow-grid" id="followGrid" aria-label="关注列表">
+    {% for f in follows %}
+      {% set plat = plat_labels.get(f['platform'], f['platform']) %}
+      {% set raw_name = (f['name'] or '').strip() %}
+      {% set display_name = raw_name or f['profile_url'] %}
+      {% set bio_text = (f.get('bio') or '').strip() %}
+      {% set av_initial = (raw_name[:1] if raw_name else plat[:1]) | upper %}
+      {% set is_failed = (f['last_result'] or '').startswith('失败') %}
+      <article class="follow-card{% if not f['enabled'] %} is-paused{% endif %}" data-platform="{{ f['platform'] }}" data-search="{{ ((f['name'] or '') ~ ' ' ~ (f.get('bio') or '') ~ ' ' ~ (f['profile_url'] or ''))|lower }}">
+        <div class="fc-top">
+          <div class="fc-av-wrap" aria-hidden="true">
+            <span class="fc-av-fallback">{{ av_initial }}</span>
+            {% if f['avatar'] %}
+            <img class="fc-av" src="/follow-avatar/{{ f['id'] }}" alt="" loading="lazy" onerror="this.style.display='none'">
+            {% endif %}
+          </div>
+          <div class="fc-info">
+            <div class="fc-name-row">
+              <a class="fc-name" href="{{ f['profile_url'] }}" target="_blank" rel="noopener noreferrer" title="{{ display_name }}">{{ display_name }}</a>
+              <span class="fc-plat">{{ plat }}</span>
+            </div>
+            {% if bio_text %}
+            <p class="fc-bio" title="{{ bio_text }}">{{ bio_text }}</p>
+            {% endif %}
+          </div>
+          <form method="post" action="/follows/{{ f['id'] }}/toggle" class="fc-toggle-form">
+            <button
+              type="submit"
+              role="switch"
+              class="ios-switch{% if f['enabled'] %} on{% endif %}"
+              aria-checked="{{ 'true' if f['enabled'] else 'false' }}"
+              aria-label="{{ ('暂停关注 ' if f['enabled'] else '启用关注 ') ~ display_name }}"
+              title="{{ '已启用，点击暂停' if f['enabled'] else '已暂停，点击启用' }}"
+            ><span></span></button>
+          </form>
+        </div>
+
+        <div class="fc-status{% if is_failed %} is-failed{% endif %}">
+          上次检查 {{ f['last_check_at'] or '未检查' }} · {{ f['last_result'] or '—' }}
+        </div>
+
+        <div class="fc-foot">
+          <form method="post" action="/follows/{{ f['id'] }}/mode" class="fc-mode-form">
+            <select name="mode" class="fc-mode-select" aria-label="下载模式" onchange="this.form.submit()">
+              <option value="recent20" {% if f['mode']=='recent20' %}selected{% endif %}>最近 20 条 + 以后的新作品</option>
+              <option value="new" {% if f['mode']=='new' %}selected{% endif %}>只下以后的新作品</option>
+              <option value="all" {% if f['mode']=='all' %}selected{% endif %}>全部（最多 20 条）+ 以后的新作品</option>
+            </select>
+            <svg class="fc-select-caret" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </form>
+          <form method="post" action="/follows/{{ f['id'] }}/delete" class="fc-del-form" onsubmit="return confirm('确定取消关注并删除该记录？')">
+            <button type="submit" class="fc-del-btn">删除</button>
+          </form>
+        </div>
+      </article>
+    {% endfor %}
+  </section>
+  <div id="followEmptyFilter" class="fc-empty" hidden>
+    <div>没有匹配的关注</div>
+    <button type="button" id="resetFilterBtn" class="fc-empty-btn">重置筛选</button>
+  </div>
+  {% endif %}
+</main>
+{% endblock %}
+{% block scripts %}
+<script>
+(function(){
+  const toggleBtn = document.getElementById('toggleAddBtn');
+  const addPanel = document.getElementById('addPanel');
+  const addUrlInput = document.getElementById('addUrlInput');
+  if (toggleBtn && addPanel) {
+    toggleBtn.addEventListener('click', function(){
+      const willShow = addPanel.hidden;
+      addPanel.hidden = !willShow;
+      toggleBtn.setAttribute('aria-expanded', String(willShow));
+      if (willShow && addUrlInput) addUrlInput.focus();
+    });
+    addPanel.addEventListener('keydown', function(e){
+      if (e.key === 'Escape' && !addPanel.hidden) {
+        addPanel.hidden = true;
+        toggleBtn.setAttribute('aria-expanded', 'false');
+        toggleBtn.focus();
+      }
+    });
+  }
+
+  const searchInput = document.getElementById('followSearch');
+  const chips = Array.from(document.querySelectorAll('.fchip'));
+  const cards = Array.from(document.querySelectorAll('.follow-card'));
+  const emptyFilter = document.getElementById('followEmptyFilter');
+  const resetBtn = document.getElementById('resetFilterBtn');
+  let activePlatform = '';
+
+  function applyFilter(){
+    if (!cards.length) return;
+    const raw = (searchInput ? searchInput.value : '').trim().toLowerCase();
+    const tokens = raw ? raw.split(/\s+/) : [];
+    let visible = 0;
+    for (const card of cards) {
+      const platOk = !activePlatform || card.dataset.platform === activePlatform;
+      const hay = card.dataset.search || '';
+      const qOk = !tokens.length || tokens.every(function(t){ return hay.indexOf(t) !== -1; });
+      const show = platOk && qOk;
+      card.style.display = show ? '' : 'none';
+      if (show) visible++;
+    }
+    if (emptyFilter) emptyFilter.hidden = visible > 0;
+  }
+
+  for (const chip of chips) {
+    chip.addEventListener('click', function(){
+      activePlatform = chip.dataset.platform || '';
+      for (const c of chips) {
+        const on = c === chip;
+        c.classList.toggle('active', on);
+        c.setAttribute('aria-pressed', String(on));
+      }
+      applyFilter();
+    });
+  }
+
+  if (searchInput) {
+    searchInput.addEventListener('input', applyFilter);
+    searchInput.addEventListener('search', applyFilter);
+  }
+
+  if (resetBtn) {
+    resetBtn.addEventListener('click', function(){
+      if (searchInput) searchInput.value = '';
+      activePlatform = '';
+      for (const c of chips) {
+        const on = (c.dataset.platform || '') === '';
+        c.classList.toggle('active', on);
+        c.setAttribute('aria-pressed', String(on));
+      }
+      applyFilter();
+    });
+  }
+})();
+</script>
+{% endblock %}

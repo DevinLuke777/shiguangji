@@ -14,9 +14,13 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 if not os.path.exists(os.path.join(ROOT, "app.py")):
     ROOT = os.path.dirname(ROOT)
 APP_PY = os.path.join(ROOT, "app.py")
+CONFIG_PY = os.path.join(ROOT, "config.py")
 INDEX_HTML = os.path.join(ROOT, "templates", "index.html")
 DETAIL_HTML = os.path.join(ROOT, "templates", "detail.html")
 BASE_HTML = os.path.join(ROOT, "templates", "base.html")
+IMMERSIVE_HTML = os.path.join(ROOT, "templates", "immersive.html")
+DOUYIN_HTML = os.path.join(ROOT, "templates", "douyin.html")
+FOLLOWS_HTML = os.path.join(ROOT, "templates", "follows.html")
 MAIN_CSS = os.path.join(ROOT, "static", "css", "main.css")
 
 VOID_ELEMENTS = frozenset({
@@ -185,12 +189,12 @@ def _check_braces_balanced(code):
 
 class SyntaxAndStructureTest(unittest.TestCase):
     def test_python_ast_valid(self):
-        for path in (APP_PY, os.path.abspath(__file__)):
+        for path in (APP_PY, CONFIG_PY, os.path.abspath(__file__)):
             tree = ast.parse(_read(path), filename=path)
             self.assertIsInstance(tree, ast.Module)
 
     def test_templates_jinja_and_html_valid(self):
-        for path in (BASE_HTML, INDEX_HTML, DETAIL_HTML):
+        for path in (BASE_HTML, INDEX_HTML, DETAIL_HTML, IMMERSIVE_HTML, DOUYIN_HTML, FOLLOWS_HTML):
             raw = _read(path)
             jerr = _check_jinja_blocks(raw)
             self.assertIsNone(jerr, f"{path}: {jerr}")
@@ -219,8 +223,31 @@ class SyntaxAndStructureTest(unittest.TestCase):
             "touch-action:none",
             ".lb img.interacting",
             ".lb img.zoomed",
+            ".imm-pause-ic",
+            ".imm-progress",
+            ".imm-progress-bar",
+            ".detail-nav",
+            ".detail-nav-link",
+            ".filter-sep",
         ):
             self.assertIn(token, css)
+
+        # 全站去红约束：--danger 为中性灰，告警用 --warn 橙色，无硬编码红色
+        self.assertIn("--danger:#6e6e73;", css)
+        self.assertIn("--danger:#48484a;", css)
+        self.assertIn("--warn:#ff9f0a;", css)
+        css_lower = css.lower()
+        for red_token in (
+            "#ff3b30",
+            "#ff453a",
+            "255,59,48",
+            "255,69,58",
+            "#fff6f5",
+            "#ffd5d0",
+            "#fffaf9",
+            "#fff0ee",
+        ):
+            self.assertNotIn(red_token, css_lower)
 
 
 class FeatureContractTest(unittest.TestCase):
@@ -269,6 +296,19 @@ class FeatureContractTest(unittest.TestCase):
         self.assertIn("public, max-age=3600", src)
         self.assertIn("_thumb.jpg", src)
         self.assertIn('(page - 1) * per_page', src)
+
+    def test_detail_live_lazy_load_vp_cap_and_nav_contract(self):
+        html = _read(DETAIL_HTML)
+        self.assertNotIn("v.preload='auto';\n    v.playsInline=true;", html)
+        self.assertIn("v.preload='none'", html)
+        self.assertIn("ensureLoaded", html)
+        self.assertIn("VP_MAX_ENTRIES=200", html)
+        self.assertIn("pruneVpCache", html)
+        self.assertIn("readVpTime", html)
+        self.assertIn("writeVpTime", html)
+        self.assertIn('class="detail-nav"', html)
+        self.assertIn("← 上一条", html)
+        self.assertIn("下一条 →", html)
 
 
 class FlaskRouteIntegrationTest(unittest.TestCase):
@@ -512,6 +552,88 @@ class FlaskRouteIntegrationTest(unittest.TestCase):
         self.assertIn("platform=xhs", flt_body)
         self.assertIn("sort=posted", flt_body)
         self.assertIn("page=2", flt_body)
+
+
+class DetailAdjacentNavTest(unittest.TestCase):
+    """验证详情页按 id 相邻的上一条/下一条链接渲染与边界隐藏"""
+
+    def setUp(self):
+        try:
+            import flask  # noqa: F401
+        except ImportError:
+            self.skipTest("当前环境未安装 Flask，跳过详情页相邻导航测试")
+
+        from unittest import mock
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
+        import config as cfg_mod
+        import db as db_mod
+        import utils as utils_mod
+        import app as app_mod
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        db_path = os.path.join(self.tmp.name, "detail_nav.db")
+        media_root = os.path.join(self.tmp.name, "media")
+        os.makedirs(media_root, exist_ok=True)
+
+        for p in (
+            mock.patch.object(cfg_mod, "DB_PATH", db_path),
+            mock.patch.object(cfg_mod, "MEDIA_ROOT", media_root),
+            mock.patch.object(db_mod, "DB_PATH", db_path),
+            mock.patch.object(utils_mod, "DB_PATH", db_path),
+            mock.patch.object(utils_mod, "MEDIA_ROOT", media_root),
+            mock.patch.object(app_mod, "DB_PATH", db_path),
+            mock.patch.object(app_mod, "MEDIA_ROOT", media_root),
+            mock.patch.dict(app_mod.app.config, {"TESTING": True}),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+        db_mod.init_db()
+        self.db = db_mod
+        self.client = app_mod.app.test_client()
+
+    def _insert(self, item_id, title):
+        conn = self.db.get_conn()
+        try:
+            conn.execute(
+                "INSERT INTO items (id, platform, title, original_url, local_path, media_type) "
+                "VALUES (?, 'xhs', ?, ?, '', 'image')",
+                (item_id, title, f"https://example.com/item/{item_id}"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_detail_prev_next_links_and_edges(self):
+        # 仅一条时隐藏导航块
+        self._insert(10, "唯一条目")
+        body_only = self.client.get("/item/10").get_data(as_text=True)
+        self.assertNotIn('class="detail-nav"', body_only)
+
+        # 三条：10（最旧）< 20（中间）< 30（最新）
+        self._insert(20, "中间条目")
+        self._insert(30, "最新条目")
+
+        # 最新条目 30：无上一条，有下一条 -> 20
+        body_newest = self.client.get("/item/30").get_data(as_text=True)
+        self.assertIn('class="detail-nav"', body_newest)
+        self.assertNotIn("← 上一条", body_newest)
+        self.assertIn('class="detail-nav-link next" href="/item/20"', body_newest)
+        self.assertIn("中间条目", body_newest)
+
+        # 中间条目 20：上一条 -> 30，下一条 -> 10
+        body_mid = self.client.get("/item/20").get_data(as_text=True)
+        self.assertIn('class="detail-nav-link prev" href="/item/30"', body_mid)
+        self.assertIn("最新条目", body_mid)
+        self.assertIn('class="detail-nav-link next" href="/item/10"', body_mid)
+        self.assertIn("唯一条目", body_mid)
+
+        # 最旧条目 10：有上一条 -> 20，无下一条
+        body_oldest = self.client.get("/item/10").get_data(as_text=True)
+        self.assertIn('class="detail-nav-link prev" href="/item/20"', body_oldest)
+        self.assertNotIn("下一条 →", body_oldest)
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ import sys
 from collections import defaultdict
 
 DB = os.environ.get("DB_PATH", "/vol1/1000/Docker/shiguangji/media_library.db")
-MEDIA = os.environ.get("MEDIA_ROOT", "/vol1/1000/Downloads/拾光集")
+MEDIA = os.environ.get("MEDIA_ROOT", "/vol1/1000/拾光集")
 TRASH = os.environ.get("TRASH_DUP_DIR", "/vol1/1000/Downloads/_trash_dup")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

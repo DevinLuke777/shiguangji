@@ -22,7 +22,7 @@ from utils import make_live_photo               # noqa: E402
 # 手工跑脚本时没有 systemd 的 env，兜底到真实媒体根目录
 MEDIA_ROOT = config.MEDIA_ROOT
 if not os.path.isdir(MEDIA_ROOT):
-    for _fallback in ("/vol1/1000/Downloads/拾光集",):
+    for _fallback in ("/vol1/1000/拾光集",):
         if os.path.isdir(_fallback):
             MEDIA_ROOT = _fallback
             break

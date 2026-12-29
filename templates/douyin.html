@@ -1,0 +1,492 @@
+{% extends "base.html" %}
+{% block title %}抖音 - 拾光集{% endblock %}
+{% block content %}
+{% set cur_msg = (msg or request.args.get('msg', '')).strip() %}
+{% set collect_st = sync_state.get('collect') if sync_state else None %}
+{% set like_st = sync_state.get('like') if sync_state else None %}
+<style>
+.dy-page{
+  max-width:760px;
+  margin:0 auto;
+  padding:20px 16px calc(36px + env(safe-area-inset-bottom,0px));
+  min-height:calc(100dvh - 180px);
+}
+.dy-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:8px 12px;
+  margin-bottom:16px;
+}
+.dy-head-left{
+  display:flex;
+  flex-direction:column;
+  gap:4px;
+}
+.dy-back{
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  font-size:13.5px;
+  font-weight:500;
+  color:var(--accent);
+  text-decoration:none;
+}
+@media (hover:hover) and (pointer:fine){
+  .dy-back:hover{text-decoration:underline}
+}
+.dy-head h1{
+  font-size:26px;
+  font-weight:700;
+  letter-spacing:-.02em;
+  line-height:1.2;
+  color:var(--text);
+}
+
+.dy-card{
+  background:var(--card);
+  border:1px solid var(--bar-line);
+  border-radius:16px;
+  padding:18px 20px;
+  margin-bottom:14px;
+  box-shadow:var(--shadow);
+}
+.dy-card-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  margin-bottom:10px;
+}
+.dy-card-head h2{
+  font-size:17px;
+  font-weight:700;
+  line-height:1.3;
+  color:var(--text);
+}
+.dy-badge{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  padding:4px 10px;
+  border-radius:999px;
+  font-size:12.5px;
+  font-weight:600;
+  line-height:1.2;
+  background:var(--fill);
+  color:var(--sub);
+  white-space:nowrap;
+}
+.dy-badge-ok{
+  color:var(--accent);
+  background:color-mix(in srgb,var(--accent) 12%,var(--card));
+}
+.dy-page [hidden]{display:none}
+.dy-badge-err{
+  color:var(--warn);
+  background:color-mix(in srgb,var(--warn) 14%,var(--card));
+}
+.dy-dot{
+  width:7px;
+  height:7px;
+  border-radius:50%;
+  background:currentColor;
+  flex-shrink:0;
+}
+
+.dy-meta{
+  font-size:13.5px;
+  line-height:1.55;
+  color:var(--text);
+  font-variant-numeric:tabular-nums;
+  margin-bottom:4px;
+}
+.dy-sub{
+  font-size:13px;
+  line-height:1.55;
+  color:var(--sub);
+  font-variant-numeric:tabular-nums;
+  overflow-wrap:anywhere;
+}
+.dy-sub.is-failed{color:var(--warn)}
+.dy-desc{
+  margin-top:10px;
+  font-size:13.5px;
+  line-height:1.6;
+  color:var(--sub);
+}
+
+.dy-alert{
+  margin-top:12px;
+  padding:10px 14px;
+  border-radius:12px;
+  font-size:13.5px;
+  line-height:1.5;
+  border:1px solid var(--border);
+  background:var(--card);
+}
+.dy-alert-ok{
+  color:var(--accent);
+  border-color:var(--accent);
+  background:color-mix(in srgb,var(--accent) 10%,var(--card));
+}
+
+.dy-actions{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:10px;
+  margin-top:14px;
+}
+.dy-inline-form{margin:0}
+.dy-btn{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  height:38px;
+  padding:0 16px;
+  border:1px solid var(--border);
+  border-radius:999px;
+  background:var(--card);
+  color:var(--text);
+  font:inherit;
+  font-size:14px;
+  font-weight:500;
+  line-height:1;
+  text-decoration:none;
+  white-space:nowrap;
+  cursor:pointer;
+  box-shadow:var(--shadow);
+  transition:border-color .18s var(--ease-apple),filter .15s var(--ease-apple),background .18s var(--ease-apple);
+}
+.dy-btn-primary{
+  border-color:transparent;
+  background:var(--accent);
+  color:var(--on-accent);
+  font-weight:600;
+}
+.dy-btn:active{filter:brightness(.88)}
+@media (hover:hover) and (pointer:fine){
+  .dy-btn:not(.dy-btn-primary):hover{border-color:var(--accent)}
+  .dy-btn-primary:hover{filter:brightness(.94)}
+}
+
+.dy-sync-list{
+  margin-top:14px;
+  padding-top:12px;
+  border-top:1px solid var(--bar-line);
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+}
+.dy-sync-row{
+  display:flex;
+  align-items:baseline;
+  gap:8px;
+  font-size:13.5px;
+  line-height:1.5;
+  color:var(--sub);
+  font-variant-numeric:tabular-nums;
+  overflow-wrap:anywhere;
+}
+.dy-sync-label{
+  display:inline-flex;
+  align-items:center;
+  padding:2px 8px;
+  border-radius:999px;
+  background:var(--fill);
+  color:var(--text);
+  font-size:12px;
+  font-weight:600;
+  flex-shrink:0;
+}
+.dy-sync-row.is-failed .dy-sync-text{color:var(--warn)}
+
+.dy-foot-note{
+  margin-top:14px;
+  padding-top:12px;
+  border-top:1px solid var(--bar-line);
+  font-size:12.5px;
+  line-height:1.6;
+  color:var(--sub);
+}
+.dy-link{
+  color:var(--accent);
+  text-decoration:none;
+  margin-left:6px;
+}
+@media (hover:hover) and (pointer:fine){
+  .dy-link:hover{text-decoration:underline}
+}
+
+@media (max-width:640px){
+  .dy-page{padding-top:16px}
+  .dy-head h1{font-size:23px}
+  .dy-card{padding:16px}
+  .dy-actions{flex-direction:column;align-items:stretch}
+  .dy-actions .dy-inline-form,
+  .dy-actions .dy-btn{width:100%}
+}
+</style>
+
+<main class="dy-page">
+  <header class="dy-head">
+    <div class="dy-head-left">
+      <a class="dy-back" href="/follows">← 返回关注</a>
+      <h1>抖音</h1>
+    </div>
+  </header>
+
+  <section class="dy-card" aria-label="抖音登录管理">
+    <div class="dy-card-head">
+      <h2>登录状态</h2>
+      <span class="dy-badge{% if cookie.status == 'ok' %} dy-badge-ok{% elif cookie.status == 'expired' %} dy-badge-err{% endif %}" id="dyCookieBadge">
+        <span class="dy-dot" aria-hidden="true"></span>
+        <span id="dyCookieBadgeText">{{ cookie.status_text }}</span>
+      </span>
+    </div>
+
+    <div class="dy-meta" id="dyCookieMeta">登录状态：{{ cookie.status_text }}</div>
+    <div class="dy-sub{% if cookie.ok is sameas false %} is-failed{% endif %}" id="dyCookieUpdated">
+      上次更新 {{ cookie.at or '未更新' }}{% if cookie.detail %} · {{ cookie.detail }}{% endif %}
+    </div>
+    <div class="dy-sub" id="dyExportPending"{% if not (cookie.export_pending and cur_msg != 'cookie_requested') %} hidden{% endif %}>已提交，稍等一会儿就会自动完成</div>
+
+    <p class="dy-desc">打开浏览器 → 用手机抖音扫码登录 → 回来点「我已扫码，保存登录」（最多 5 分钟）</p>
+
+    {% if cur_msg == 'cookie_requested' %}
+    <div class="dy-alert dy-alert-ok" id="dyCookieAlert" role="status">已提交，最多 5 分钟内完成，本页会自动更新状态</div>
+    {% endif %}
+
+    <div class="dy-actions">
+      <a class="dy-btn dy-btn-primary" href="{{ douyin_browser_url }}" target="_blank" rel="noopener">打开浏览器扫码</a>
+      <form method="post" action="/douyin/export" class="dy-inline-form">
+        <button type="submit" class="dy-btn">我已扫码，保存登录</button>
+      </form>
+    </div>
+  </section>
+
+  <section class="dy-card" aria-label="同步抖音收藏与点赞">
+    <div class="dy-card-head">
+      <h2>同步我的收藏与点赞</h2>
+      <span class="dy-badge dy-badge-ok" id="dySyncBadge"{% if not sync_running %} hidden{% endif %}>
+        <span class="dy-dot" aria-hidden="true"></span>
+        同步中
+      </span>
+    </div>
+
+    {% if cur_msg == 'syncing' %}
+    <div class="dy-alert dy-alert-ok" id="dySyncAlert" role="status">已在后台同步，完成后本页会自动更新结果</div>
+    {% endif %}
+
+    <div class="dy-actions">
+      <form method="post" action="/douyin/sync/collect" class="dy-inline-form">
+        <button type="submit" class="dy-btn dy-btn-primary">同步我的收藏</button>
+      </form>
+      <form method="post" action="/douyin/sync/like" class="dy-inline-form">
+        <button type="submit" class="dy-btn">同步我的点赞</button>
+      </form>
+    </div>
+
+    <div class="dy-sync-list">
+      <div class="dy-sync-row{% if collect_st and collect_st.get('ok') is sameas false %} is-failed{% endif %}" id="dySyncCollect">
+        <span class="dy-sync-label">收藏</span>
+        <span class="dy-sync-text">
+          {% if collect_st %}
+            {% if collect_st.get('ok') %}
+              上次 {{ collect_st.get('at') or '—' }} · 共 {{ collect_st.get('total', 0) }} 条，新增 {{ collect_st.get('added', 0) }} 条，跳过 {{ collect_st.get('skipped', 0) }}
+            {% else %}
+              上次 {{ collect_st.get('at') or '—' }} · 失败：{{ collect_st.get('detail') or '未知原因' }}
+            {% endif %}
+          {% else %}
+            尚未同步
+          {% endif %}
+        </span>
+      </div>
+
+      <div class="dy-sync-row{% if like_st and like_st.get('ok') is sameas false %} is-failed{% endif %}" id="dySyncLike">
+        <span class="dy-sync-label">点赞</span>
+        <span class="dy-sync-text">
+          {% if like_st %}
+            {% if like_st.get('ok') %}
+              上次 {{ like_st.get('at') or '—' }} · 共 {{ like_st.get('total', 0) }} 条，新增 {{ like_st.get('added', 0) }} 条，跳过 {{ like_st.get('skipped', 0) }}
+            {% else %}
+              上次 {{ like_st.get('at') or '—' }} · 失败：{{ like_st.get('detail') or '未知原因' }}
+            {% endif %}
+          {% else %}
+            尚未同步
+          {% endif %}
+        </span>
+      </div>
+    </div>
+
+    <p class="dy-foot-note">
+      同步会把列表里的抖音作品加进下载队列（已收藏的自动跳过），下载完成后进拾光集。<a class="dy-link" href="/queue">查看队列 →</a>
+    </p>
+  </section>
+</main>
+{% endblock %}
+{% block scripts %}
+<script>
+(function(){
+  var POLL_MS = 3000;
+  var MAX_ERRORS = 10;
+
+  var cookieBadge = document.getElementById('dyCookieBadge');
+  var cookieBadgeText = document.getElementById('dyCookieBadgeText');
+  var cookieMeta = document.getElementById('dyCookieMeta');
+  var cookieUpdated = document.getElementById('dyCookieUpdated');
+  var exportPendingEl = document.getElementById('dyExportPending');
+  var cookieAlert = document.getElementById('dyCookieAlert');
+  var syncBadge = document.getElementById('dySyncBadge');
+  var syncAlert = document.getElementById('dySyncAlert');
+  var collectRow = document.getElementById('dySyncCollect');
+  var likeRow = document.getElementById('dySyncLike');
+
+  var curMsg = {{ (msg or request.args.get('msg', '')).strip() | tojson }};
+  var prevExportPending = {{ 'true' if cookie.export_pending else 'false' }};
+  var prevSyncing = {{ 'true' if sync_running else 'false' }};
+  var polling = prevExportPending || prevSyncing || curMsg === 'cookie_requested' || curMsg === 'syncing';
+  var timer = null;
+  var inFlight = false;
+  var errCount = 0;
+
+  function clearTimer(){
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  function renderSyncRow(rowEl, st){
+    if (!rowEl) return;
+    var textEl = rowEl.querySelector('.dy-sync-text');
+    if (!textEl) return;
+    if (!st || typeof st !== 'object' || !Object.keys(st).length) {
+      rowEl.classList.remove('is-failed');
+      textEl.textContent = '尚未同步';
+      return;
+    }
+    var at = st.at || '—';
+    if (st.ok) {
+      rowEl.classList.remove('is-failed');
+      var total = st.total != null ? st.total : 0;
+      var added = st.added != null ? st.added : 0;
+      var skipped = st.skipped != null ? st.skipped : 0;
+      textEl.textContent = '上次 ' + at + ' · 共 ' + total + ' 条，新增 ' + added + ' 条，跳过 ' + skipped;
+    } else {
+      rowEl.classList.add('is-failed');
+      textEl.textContent = '上次 ' + at + ' · 失败：' + (st.detail || '未知原因');
+    }
+  }
+
+  function applyStatus(data){
+    if (!data || typeof data !== 'object') return;
+    var c = data.cookie || {};
+    var syncMap = data.sync || {};
+    var nowExportPending = !!c.export_pending;
+    var nowSyncing = !!data.syncing;
+
+    if (cookieBadge) {
+      cookieBadge.classList.toggle('dy-badge-ok', c.status === 'ok');
+      cookieBadge.classList.toggle('dy-badge-err', c.status === 'expired');
+    }
+    var stText = c.status_text || '未登录';
+    if (cookieBadgeText) cookieBadgeText.textContent = stText;
+    if (cookieMeta) cookieMeta.textContent = '登录状态：' + stText;
+
+    if (cookieUpdated) {
+      var upd = '上次更新 ' + (c.at || '未更新');
+      if (c.detail) upd += ' · ' + c.detail;
+      cookieUpdated.textContent = upd;
+      cookieUpdated.classList.toggle('is-failed', c.ok === false);
+    }
+
+    if (cookieAlert && !nowExportPending) {
+      if (c.ok === true) {
+        cookieAlert.textContent = '登录状态已更新';
+        cookieAlert.hidden = false;
+      } else {
+        cookieAlert.hidden = true;
+      }
+    }
+    if (exportPendingEl) {
+      var cookieAlertShown = !!(cookieAlert && !cookieAlert.hidden);
+      exportPendingEl.hidden = !(nowExportPending && !cookieAlertShown);
+    }
+
+    if (syncBadge) syncBadge.hidden = !nowSyncing;
+    if (syncAlert && !nowSyncing) {
+      syncAlert.hidden = true;
+    }
+
+    renderSyncRow(collectRow, syncMap.collect);
+    renderSyncRow(likeRow, syncMap.like);
+
+    prevExportPending = nowExportPending;
+    prevSyncing = nowSyncing;
+
+    if (!nowExportPending && !nowSyncing) {
+      polling = false;
+      clearTimer();
+    }
+  }
+
+  function scheduleNext(delay){
+    clearTimer();
+    if (!polling || document.hidden) return;
+    timer = setTimeout(poll, delay);
+  }
+
+  function poll(){
+    if (!polling || document.hidden || inFlight) return;
+    inFlight = true;
+    fetch('/api/douyin/status', {
+      credentials: 'same-origin',
+      cache: 'no-store'
+    })
+      .then(function(resp){
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.json();
+      })
+      .then(function(data){
+        errCount = 0;
+        inFlight = false;
+        applyStatus(data);
+        if (polling) scheduleNext(POLL_MS);
+      })
+      .catch(function(){
+        inFlight = false;
+        errCount += 1;
+        if (errCount >= MAX_ERRORS) {
+          polling = false;
+          clearTimer();
+          return;
+        }
+        if (polling) scheduleNext(POLL_MS);
+      });
+  }
+
+  document.addEventListener('visibilitychange', function(){
+    if (!polling) return;
+    if (document.hidden) {
+      clearTimer();
+    } else {
+      poll();
+    }
+  });
+
+  window.addEventListener('pagehide', clearTimer);
+
+  if (polling) {
+    if (!prevExportPending && !prevSyncing) {
+      poll();
+    } else {
+      scheduleNext(POLL_MS);
+    }
+  }
+})();
+</script>
+{% endblock %}

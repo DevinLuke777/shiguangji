@@ -38,6 +38,10 @@ XHS_COOKIE_FILE = os.environ.get("XHS_COOKIE_FILE", "")
 # ── 轻解析服务 ──────────────────────────────────────
 LITE_PARSER_URL = os.environ.get("LITE_PARSER_URL", "http://localhost:8086")
 
+# ── 抖音扫码浏览器地址 ──────────────────────────────
+# 抖音扫码用的网页浏览器地址，默认内网；以后有公网入口改环境变量或这里
+DOUYIN_BROWSER_URL = os.environ.get("DOUYIN_BROWSER_URL", "https://192.168.1.9:3001")
+
 # ── 代理设置（X/Twitter 下载用）─────────────────────
 PROXY_URL = os.environ.get("PROXY_URL", "http://127.0.0.1:20172")
 

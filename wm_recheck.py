@@ -12,7 +12,7 @@ from datetime import date
 from pathlib import Path
 
 APP = Path('/vol1/1000/Docker/shiguangji')
-MEDIA = Path(os.environ.get('MEDIA_ROOT', '/vol1/1000/Downloads/拾光集'))
+MEDIA = Path(os.environ.get('MEDIA_ROOT', '/vol1/1000/拾光集'))
 DB = Path(os.environ.get('DB_PATH', str(APP / 'media_library.db')))
 STATE = Path(os.environ.get('WM_STATE_DIR', '/home/16675244747/.hermes/shiguangji-wmscan'))
 CANDIDATES = MEDIA / '.wm-recheck'

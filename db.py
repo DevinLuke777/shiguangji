@@ -15,9 +15,12 @@ from logger import log
 
 def get_conn() -> sqlite3.Connection:
     """获取数据库连接，启用外键约束和 WAL 模式"""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+    if not mode_row or str(mode_row[0]).lower() != "wal":
+        conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -35,6 +38,33 @@ def db_cursor() -> Generator[sqlite3.Cursor, None, None]:
         raise
     finally:
         conn.close()
+
+
+_DELETED_KEYS_DDL = """
+    CREATE TABLE IF NOT EXISTS deleted_keys (
+        content_key TEXT PRIMARY KEY,
+        platform TEXT,
+        title TEXT,
+        deleted_at TEXT DEFAULT (datetime('now','localtime'))
+    )
+"""
+
+
+def is_deleted_key(content_key: str) -> bool:
+    """完整键按平台精确匹配。仅有作品 ID 时按字面量匹配 :<id> 后缀。"""
+    key = (content_key or "").strip()
+    if not key:
+        return False
+    with db_cursor() as cur:
+        # 独立运行巡检或同步时，旧库可能尚未由 Web 端初始化。
+        cur.execute(_DELETED_KEYS_DDL)
+        if ":" in key:
+            cur.execute("SELECT 1 FROM deleted_keys WHERE content_key=?", (key,))
+        else:
+            suffix = ":" + key
+            cur.execute("SELECT 1 FROM deleted_keys WHERE substr(content_key, ?) = ? LIMIT 1",
+                        (-len(suffix), suffix))
+        return cur.fetchone() is not None
 
 
 _FAVORITES_DDL = """
@@ -110,6 +140,7 @@ def init_db() -> None:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_platform ON items(platform)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_date ON items(post_date)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_author ON items(author_name)")
+        cur.execute(_DELETED_KEYS_DDL)
         cur.execute(_FAVORITES_DDL)
         cur.execute(_HISTORY_DDL)
         cur.execute(_HISTORY_INDEX_DDL)
@@ -231,17 +262,19 @@ def record_view(item_id: int, max_rows: int = _HISTORY_MAX_ROWS) -> None:
             (item_id,),
         )
         if max_rows > 0:
-            conn.execute(
-                """
-                DELETE FROM history
-                WHERE item_id NOT IN (
-                    SELECT item_id FROM history
-                    ORDER BY viewed_at DESC, (item_id = ?) DESC, item_id DESC
-                    LIMIT ?
+            cnt = conn.execute("SELECT COUNT(*) FROM history").fetchone()[0]
+            if cnt > max_rows:
+                conn.execute(
+                    """
+                    DELETE FROM history
+                    WHERE item_id NOT IN (
+                        SELECT item_id FROM history
+                        ORDER BY viewed_at DESC, (item_id = ?) DESC, item_id DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (item_id, max_rows),
                 )
-                """,
-                (item_id, max_rows),
-            )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -285,6 +318,40 @@ def get_random_item_id() -> Optional[int]:
         conn.close()
 
 
+def _build_items_filter(
+    q: str = "",
+    platform: str = "",
+    author: str = "",
+    media: str = "",
+) -> Tuple[List[str], List[Any]]:
+    """构造 items 表的公共筛选 WHERE 片段与参数（表别名固定为 i）"""
+    where_parts: List[str] = []
+    params: List[Any] = []
+
+    if q:
+        q_clean = q.strip()
+        id_str = q_clean.lstrip("#")
+        if id_str.isascii() and id_str.isdigit() and int(id_str) <= (1 << 63) - 1:
+            where_parts.append(
+                "(i.title LIKE ? OR i.author_name LIKE ? OR i.content LIKE ? OR i.id = ?)"
+            )
+            params.extend([f"%{q_clean}%", f"%{q_clean}%", f"%{q_clean}%", int(id_str)])
+        else:
+            where_parts.append("(i.title LIKE ? OR i.author_name LIKE ? OR i.content LIKE ?)")
+            params.extend([f"%{q}%", f"%{q}%", f"%{q}%"])
+    if platform:
+        where_parts.append("i.platform=?")
+        params.append(platform)
+    if author:
+        where_parts.append("i.author_name=?")
+        params.append(author)
+    if media in ("image", "video"):
+        where_parts.append("i.media_type=?")
+        params.append(media)
+
+    return where_parts, params
+
+
 def query_items(
     q: str = "",
     platform: str = "",
@@ -300,28 +367,17 @@ def query_items(
     查询条目，支持搜索/筛选/排序/分页/特别收藏过滤。
     返回 (items, total_count)，每项均包含 fav 布尔字段。
     """
-    where_parts: List[str] = []
-    params: List[Any] = []
-
-    if q:
-        where_parts.append("(i.title LIKE ? OR i.author_name LIKE ? OR i.content LIKE ?)")
-        params.extend([f"%{q}%", f"%{q}%", f"%{q}%"])
-    if platform:
-        where_parts.append("i.platform=?")
-        params.append(platform)
-    if author:
-        where_parts.append("i.author_name=?")
-        params.append(author)
-    if media in ("image", "video"):
-        where_parts.append("i.media_type=?")
-        params.append(media)
-
+    where_parts, params = _build_items_filter(
+        q=q, platform=platform, author=author, media=media
+    )
     where_sql = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
 
     # 排序
-    sort_col = "i.post_date" if sort in ("posted", "post") else "i.created_at"
     sort_dir = "ASC" if direction == "asc" else "DESC"
-    null_handling = f"({sort_col} IS NULL OR {sort_col}='') ASC," if sort_col == "i.post_date" else ""
+    if sort in ("posted", "post"):
+        order_sql = f"(i.post_date IS NULL OR i.post_date='') ASC, COALESCE(i.post_date, '') {sort_dir}, i.id {sort_dir}"
+    else:
+        order_sql = f"i.created_at {sort_dir}, i.id {sort_dir}"
 
     join_sql = (
         "INNER JOIN favorites f ON f.item_id = i.id"
@@ -346,7 +402,7 @@ def query_items(
         offset = (page - 1) * per_page
         sql = (
             f"SELECT i.*, {fav_expr} AS _is_fav FROM items i {join_sql}{where_sql} "
-            f"ORDER BY {null_handling} {sort_col} {sort_dir}, i.id {sort_dir} "
+            f"ORDER BY {order_sql} "
             f"LIMIT ? OFFSET ?"
         )
         rows = conn.execute(sql, params + [per_page, offset]).fetchall()
@@ -359,6 +415,204 @@ def query_items(
         conn.close()
 
     return items, total
+
+
+def _immersive_order_and_cursor(
+    sort: str,
+    direction: str,
+    anchor: Optional[sqlite3.Row],
+) -> Tuple[str, Optional[str], List[Any]]:
+    """返回沉浸流的 (order_sql, cursor_where_or_None, cursor_params)。
+    sort: ""（默认全库按 id 倒序）、"created"（按 created_at DESC, id DESC）、
+          "posted"/"post"（按发布日期倒序，空值放最后，同值按 id 倒序）。
+    direction: "next"（流中靠后）或 "prev"（流中靠前，离 anchor 最近优先返回）。
+    """
+    is_next = direction != "prev"
+
+    if sort in ("posted", "post"):
+        order_sql = (
+            "(i.post_date IS NULL OR i.post_date='') ASC, COALESCE(i.post_date, '') DESC, i.id DESC"
+            if is_next
+            else "(i.post_date IS NULL OR i.post_date='') DESC, COALESCE(i.post_date, '') ASC, i.id ASC"
+        )
+        if anchor is None:
+            return order_sql, None, []
+        a_id = int(anchor["id"])
+        a_val = anchor["post_date"] or ""
+        if a_val:
+            if is_next:
+                return (
+                    order_sql,
+                    "((i.post_date IS NULL OR i.post_date='') OR i.post_date < ? OR (i.post_date = ? AND i.id < ?))",
+                    [a_val, a_val, a_id],
+                )
+            return (
+                order_sql,
+                "(i.post_date IS NOT NULL AND i.post_date != '' AND (i.post_date > ? OR (i.post_date = ? AND i.id > ?)))",
+                [a_val, a_val, a_id],
+            )
+        if is_next:
+            return (
+                order_sql,
+                "((i.post_date IS NULL OR i.post_date='') AND i.id < ?)",
+                [a_id],
+            )
+        return (
+            order_sql,
+            "((i.post_date IS NOT NULL AND i.post_date != '') OR ((i.post_date IS NULL OR i.post_date='') AND i.id > ?))",
+            [a_id],
+        )
+
+    if sort == "created":
+        order_sql = (
+            "(i.created_at IS NULL) ASC, COALESCE(i.created_at, '') DESC, i.id DESC"
+            if is_next
+            else "(i.created_at IS NULL) DESC, COALESCE(i.created_at, '') ASC, i.id ASC"
+        )
+        if anchor is None:
+            return order_sql, None, []
+        a_id = int(anchor["id"])
+        a_val = anchor["created_at"]
+        if a_val is not None:
+            if is_next:
+                return (
+                    order_sql,
+                    "(i.created_at IS NULL OR i.created_at < ? OR (i.created_at = ? AND i.id < ?))",
+                    [a_val, a_val, a_id],
+                )
+            return (
+                order_sql,
+                "(i.created_at IS NOT NULL AND (i.created_at > ? OR (i.created_at = ? AND i.id > ?)))",
+                [a_val, a_val, a_id],
+            )
+        if is_next:
+            return (
+                order_sql,
+                "(i.created_at IS NULL AND i.id < ?)",
+                [a_id],
+            )
+        return (
+            order_sql,
+            "(i.created_at IS NOT NULL OR (i.created_at IS NULL AND i.id > ?))",
+            [a_id],
+        )
+
+    order_sql = "i.id DESC" if is_next else "i.id ASC"
+    if anchor is None:
+        return order_sql, None, []
+    a_id = int(anchor["id"])
+    if is_next:
+        return order_sql, "i.id < ?", [a_id]
+    return order_sql, "i.id > ?", [a_id]
+
+
+def query_immersive_items(
+    anchor_id: Optional[int] = None,
+    direction: str = "next",
+    limit: int = 4,
+    q: str = "",
+    platform: str = "",
+    author: str = "",
+    media: str = "",
+    sort: str = "",
+    fav_only: bool = False,
+) -> Optional[List[Dict[str, Any]]]:
+    """按筛选+排序流获取沉浸浏览相邻条目；若指定 anchor_id 但不存在则返回 None"""
+    conn = get_conn()
+    try:
+        if fav_only:
+            ensure_favorites_table(conn)
+        anchor = None
+        if anchor_id is not None:
+            anchor = conn.execute(
+                "SELECT id, created_at, post_date FROM items WHERE id=?",
+                (anchor_id,),
+            ).fetchone()
+            if anchor is None:
+                return None
+
+        where_parts, params = _build_items_filter(
+            q=q, platform=platform, author=author, media=media
+        )
+        order_sql, cursor_where, cursor_params = _immersive_order_and_cursor(
+            sort, direction, anchor
+        )
+        if cursor_where:
+            where_parts.append(cursor_where)
+            params.extend(cursor_params)
+
+        join_sql = "INNER JOIN favorites f ON f.item_id = i.id" if fav_only else ""
+        where_sql = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
+        sql = (
+            f"SELECT i.* FROM items i {join_sql}{where_sql} "
+            f"ORDER BY {order_sql} LIMIT ?"
+        )
+        rows = conn.execute(sql, params + [limit]).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_immersive_start_item(
+    start_id: Optional[int] = None,
+    q: str = "",
+    platform: str = "",
+    author: str = "",
+    media: str = "",
+    sort: str = "",
+    fav_only: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """获取沉浸页首屏条目：优先 start_id（需符合当前筛选），否则取筛选排序流第一条"""
+    conn = get_conn()
+    try:
+        if fav_only:
+            ensure_favorites_table(conn)
+        join_sql = "INNER JOIN favorites f ON f.item_id = i.id" if fav_only else ""
+        where_parts, params = _build_items_filter(
+            q=q, platform=platform, author=author, media=media
+        )
+        if start_id is not None and start_id > 0:
+            start_where = " WHERE " + " AND ".join(where_parts + ["i.id = ?"])
+            row = conn.execute(
+                f"SELECT i.* FROM items i {join_sql}{start_where} LIMIT 1",
+                params + [start_id],
+            ).fetchone()
+            if row is not None:
+                return dict(row)
+
+        order_sql, _, _ = _immersive_order_and_cursor(sort, "next", None)
+        where_sql = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
+        row = conn.execute(
+            f"SELECT i.* FROM items i {join_sql}{where_sql} ORDER BY {order_sql} LIMIT 1",
+            params,
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_adjacent_items(
+    item_id: int,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """按 id 倒序时间线返回详情页相邻条目：(prev_item(id>cur 最近), next_item(id<cur 最近))"""
+    conn = get_conn()
+    try:
+        prev_row = conn.execute(
+            "SELECT id, title FROM items WHERE id > ? ORDER BY id ASC LIMIT 1",
+            (item_id,),
+        ).fetchone()
+        next_row = conn.execute(
+            "SELECT id, title FROM items WHERE id < ? ORDER BY id DESC LIMIT 1",
+            (item_id,),
+        ).fetchone()
+        return (
+            dict(prev_row) if prev_row else None,
+            dict(next_row) if next_row else None,
+        )
+    except sqlite3.OperationalError:
+        return None, None
+    finally:
+        conn.close()
 
 
 def get_item(item_id: int) -> Optional[Dict[str, Any]]:
@@ -434,18 +688,50 @@ def insert_item(data: Dict[str, Any]) -> bool:
         return False
 
 
+def _begin_item_deletion(conn: sqlite3.Connection, ids: List[int]) -> List[Optional[str]]:
+    """开始写事务，记录用户删除的作品并删行。由调用方提交或回滚。"""
+    from utils import content_key_from_url
+
+    # 旧条目的短链展开可能需要联网，先在写锁外按 URL 缓存推导结果。
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
+    inferred = {}
+    if "original_url" in cols:
+        sql = "SELECT original_url FROM items WHERE id=?"
+        if "content_key" in cols:
+            sql += " AND trim(coalesce(content_key, ''))=''"
+        for item_id in ids:
+            row = conn.execute(sql, (item_id,)).fetchone()
+            if row and row[0] and row[0] not in inferred:
+                inferred[row[0]] = content_key_from_url(row[0])
+
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute(_DELETED_KEYS_DDL)
+    deleted = []
+    for item_id in ids:
+        row = conn.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
+        if row is None:
+            continue
+        item = dict(row)
+        key = (item.get("content_key") or "").strip()
+        if not key:
+            url = item.get("original_url") or ""
+            # 预读后链接若有变化，不复用旧链接的键。
+            key = inferred[url] if url in inferred else content_key_from_url(url, resolve=False)
+        if key:
+            conn.execute(
+                "INSERT OR IGNORE INTO deleted_keys (content_key, platform, title) VALUES (?, ?, ?)",
+                (key, item.get("platform"), item.get("title")),
+            )
+        conn.execute("DELETE FROM items WHERE id=?", (item_id,))
+        deleted.append(item["local_path"])
+    return deleted
+
+
 def delete_item(item_id: int) -> Optional[str]:
     """删除条目，返回 local_path（用于清理文件）"""
-    conn = get_conn()
-    try:
-        row = conn.execute("SELECT local_path FROM items WHERE id=?", (item_id,)).fetchone()
-        if not row:
-            return None
-        conn.execute("DELETE FROM items WHERE id=?", (item_id,))
-        conn.commit()
-        return row[0]
-    finally:
-        conn.close()
+    with db_cursor() as cur:
+        deleted = _begin_item_deletion(cur.connection, [item_id])
+        return deleted[0] if deleted else None
 
 
 def normalize_local_path(path: Optional[str], media_root: str = "") -> str:
@@ -495,14 +781,7 @@ def delete_items_tx(item_ids, media_root: str = "") -> Generator[List[str], None
     conn.create_function("sgj_paths_overlap", 2,
                          lambda a, b: int(paths_overlap(a, b, media_root)))
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        deleted = []
-        for item_id in ids:
-            row = conn.execute("SELECT local_path FROM items WHERE id=?", (item_id,)).fetchone()
-            if row is None:
-                continue
-            conn.execute("DELETE FROM items WHERE id=?", (item_id,))
-            deleted.append(row[0])
+        deleted = _begin_item_deletion(conn, ids)
 
         orphans, free = [], {}
         for raw in deleted:
@@ -749,6 +1028,7 @@ def migrate_db() -> None:
             _set_schema_version(cur, 7)
             log.info("迁移: v7 — 添加 content_key 字段（平台原生 ID 去重）")
 
+        cur.execute(_DELETED_KEYS_DDL)
         conn.commit()
     finally:
         conn.close()

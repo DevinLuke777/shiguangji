@@ -57,6 +57,9 @@ def _bootstrap_modules(workdir):
     utils_mod.pick_stream = lambda *a, **kw: None
     utils_mod.parse_xhs_meta = lambda *a, **kw: {}
     utils_mod.trash_duplicate = lambda *a, **kw: None
+    utils_mod.content_key_from_url = lambda *a, **kw: ""
+    utils_mod.iter_unique_dir_candidates = lambda *a, **kw: iter(())
+    utils_mod.make_unique_dir = lambda *a, **kw: ""
 
     gc_mod = types.ModuleType("gallery_check")
     gc_mod.check_gallery_completeness = lambda *a, **kw: None

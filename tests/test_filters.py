@@ -227,6 +227,76 @@ class IndexFilterLinksTest(unittest.TestCase):
         hidden = {i["name"]: i["value"] for i in form["inputs"] if i.get("type") == "hidden"}
         self.assertEqual(canon(hidden), without(expect, "q"))
 
+    # ─── 视频 / 图文筛选胶囊 ────────────────────────
+    def test_media_chips_toggle_active_and_keep_filters(self):
+        # 未选 media：两个胶囊均非 active，点击带入 media=video / media=image 并保留其他筛选且重置 page
+        page, _ = self.get({"platform": "抖音", "sort": "posted", "fav": "1", "page": "3"})
+        vid = self.find(page, "视频", "media-chip")
+        img = self.find(page, "图文", "media-chip")
+        self.assertNotIn("active", vid["attrs"].get("class", "").split())
+        self.assertNotIn("active", img["attrs"].get("class", "").split())
+        self.assertEqual(canon(self.params(vid["attrs"]["href"])),
+                         {"platform": "抖音", "media": "video", "sort": "posted", "fav": "1"})
+        self.assertEqual(canon(self.params(img["attrs"]["href"])),
+                         {"platform": "抖音", "media": "image", "sort": "posted", "fav": "1"})
+        # 平台胶囊 active 逻辑不受影响
+        self.assertIn("active", self.find(page, "抖音", "chip")["attrs"].get("class", "").split())
+        self.assertNotIn("active", self.find(page, "全部", "chip")["attrs"].get("class", "").split())
+
+        # 已选 media=video：视频胶囊 active 且再点一次取消回全部；图文切换为 image；平台胶囊 active 不变
+        page_v, _ = self.get({"platform": "抖音", "media": "video", "sort": "posted"})
+        vid_on = self.find(page_v, "视频", "media-chip")
+        img_off = self.find(page_v, "图文", "media-chip")
+        self.assertIn("active", vid_on["attrs"].get("class", "").split())
+        self.assertNotIn("active", img_off["attrs"].get("class", "").split())
+        self.assertEqual(canon(self.params(vid_on["attrs"]["href"])),
+                         {"platform": "抖音", "sort": "posted"})
+        self.assertEqual(canon(self.params(img_off["attrs"]["href"])),
+                         {"platform": "抖音", "media": "image", "sort": "posted"})
+        self.assertIn("active", self.find(page_v, "抖音", "chip")["attrs"].get("class", "").split())
+
+        # 已选 media=image：图文胶囊 active 且再点一次取消；未选平台时「全部」保持 active
+        page_i, _ = self.get({"media": "image"})
+        img_on = self.find(page_i, "图文", "media-chip")
+        self.assertIn("active", img_on["attrs"].get("class", "").split())
+        self.assertEqual(canon(self.params(img_on["attrs"]["href"])), {})
+        self.assertIn("active", self.find(page_i, "全部", "chip")["attrs"].get("class", "").split())
+
+    # ─── 首页沉浸入口透传白名单筛选参数 ──────────────
+    def test_immersive_entries_carry_whitelisted_filters_only(self):
+        query = list({
+            "q": "猫", "platform": "抖音", "author": "张三",
+            "media": "video", "sort": "posted", "fav": "1",
+        }.items()) + [("evil", "1"), ("msg", "added"), ("page", "2")]
+        page, _ = self.get(query)
+        expected = {
+            "q": "猫", "platform": "抖音", "author": "张三",
+            "media": "video", "sort": "posted", "fav": "1",
+        }
+
+        top_btns = [r for r in page.links if "imm-btn" in r["attrs"].get("class", "").split()]
+        self.assertEqual(len(top_btns), 1)
+        top_parts = urlsplit(top_btns[0]["attrs"]["href"])
+        self.assertEqual(top_parts.path, "/immersive")
+        top_params = {k: v[0] for k, v in parse_qs(top_parts.query).items()}
+        self.assertEqual(top_params, expected)
+
+        card_btns = [r for r in page.links if "imm-go" in r["attrs"].get("class", "").split()]
+        self.assertEqual(len(card_btns), 2)
+        for btn in card_btns:
+            parts = urlsplit(btn["attrs"]["href"])
+            self.assertEqual(parts.path, "/immersive")
+            params = {k: v[0] for k, v in parse_qs(parts.query).items()}
+            self.assertEqual(params.get("start"), btn["attrs"].get("data-imm"))
+            self.assertEqual(without(params, "start"), expected)
+
+        # 管理模式下顶栏沉浸入口也不透传 mode=manage
+        page_m, _ = self.get({"mode": "manage", "platform": "抖音", "media": "video"})
+        top_m = [r for r in page_m.links if "imm-btn" in r["attrs"].get("class", "").split()][0]
+        top_m_params = {k: v[0] for k, v in parse_qs(urlsplit(top_m["attrs"]["href"]).query).items()}
+        self.assertNotIn("mode", top_m_params)
+        self.assertEqual(canon(top_m_params), {"platform": "抖音", "media": "video"})
+
 
 # ─── 排序：真实临时 SQLite，不 mock query_items ──────────
 # (id, post_date, created_at)：1-3 发布与采集顺序相反；4/5 发布日期为空串/NULL；6-8 两种时间都相同

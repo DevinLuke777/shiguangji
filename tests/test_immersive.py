@@ -3,7 +3,9 @@
 
 使用 Flask test_client + 临时 SQLite DB 与临时媒体目录夹具，不触碰真实生产库。
 """
+import json
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -68,6 +70,7 @@ class ImmersiveRoutesTest(unittest.TestCase):
         author_name="测试作者",
         author_avatar="https://example.com/av.jpg",
         post_date="2026-12-20 12:00:00",
+        created_at=None,
         original_url=None,
         local_path="",
         media_type="image",
@@ -83,7 +86,18 @@ class ImmersiveRoutesTest(unittest.TestCase):
         conn = db.get_conn()
         try:
             url = original_url or f"https://example.com/post/{item_id or os.urandom(4).hex()}"
-            if item_id is not None:
+            if item_id is not None and created_at is not None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO items
+                    (id, platform, title, content, author_name, author_avatar,
+                     post_date, original_url, local_path, media_type, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (item_id, platform, title, content, author_name, author_avatar,
+                     post_date, url, local_path, media_type, created_at),
+                )
+            elif item_id is not None:
                 cur = conn.execute(
                     """
                     INSERT INTO items
@@ -93,6 +107,17 @@ class ImmersiveRoutesTest(unittest.TestCase):
                     """,
                     (item_id, platform, title, content, author_name, author_avatar,
                      post_date, url, local_path, media_type),
+                )
+            elif created_at is not None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO items
+                    (platform, title, content, author_name, author_avatar,
+                     post_date, original_url, local_path, media_type, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (platform, title, content, author_name, author_avatar,
+                     post_date, url, local_path, media_type, created_at),
                 )
             else:
                 cur = conn.execute(
@@ -186,6 +211,49 @@ class ImmersiveRoutesTest(unittest.TestCase):
         self.assertEqual([it["id"] for it in r_prev_edge.get_json()["items"]], [7])
         r_prev_top = self.client.get("/api/immersive/items?anchor=7&dir=prev&limit=4")
         self.assertEqual(r_prev_top.get_json()["items"], [])
+
+    def test_codec_gates_detail_live_and_immersive_playback(self):
+        from compat_transcode import save_state
+
+        self._add_item(item_id=1, local_path="mixed", media_type="video",
+                       files=("main.mp4", "pic_1.jpg", "pic_live1.mp4", "pic_2.jpg", "pic_2.mov"))
+        self._add_item(item_id=2, local_path="movie", media_type="video", files=("main.mp4",))
+        probes = {}
+        keys = {}
+        for rel, codec in (("mixed/main.mp4", "h264"), ("mixed/pic_live1.mp4", "hevc"),
+                           ("mixed/pic_2.mov", "h264"), ("movie/main.mp4", "hevc")):
+            st = os.stat(os.path.join(self.media_root, rel))
+            keys[rel] = utils.compat_cache_key(rel, st.st_size, st.st_mtime_ns)
+            probes[keys[rel]] = {"video_codec": codec, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        save_state(self.compat_dir, {"probes": probes, "failures": {}})
+        with mock.patch.dict(os.environ, {"COMPAT_CACHE_DIR": self.compat_dir}):
+            detail = self.client.get("/item/1").get_data(as_text=True)
+            self.assertIn('src="/media/mixed/main.mp4"', detail)
+            self.assertNotIn('/compat/mixed/main.mp4', detail)
+            self.assertNotIn('/compat/mixed/pic_2.mov', detail)
+            self.assertEqual(detail.count('data-compat="/compat/mixed/pic_live1.mp4"'), 2)
+            self.assertIn('data-compat="/compat/movie/main.mp4"', self.client.get("/item/2").get_data(as_text=True))
+
+            direct = self.client.get("/immersive?start=1").get_data(as_text=True)
+            self.assertNotIn('data-compat="/compat/mixed/main.mp4"', direct)
+            compat = self.client.get("/immersive?start=2").get_data(as_text=True)
+            self.assertIn('data-compat="/compat/movie/main.mp4"', compat)
+            rows = self.client.get("/api/immersive/items").get_json()["items"]
+            self.assertEqual([m["is_hevc"] for row in rows for m in row["media"] if m["type"] == "video"],
+                             [True, False])
+
+            # 状态被替换后应重新读取。没有探测记录时仍能认出同 key 的兼容文件。
+            movie = "movie/main.mp4"
+            save_state(self.compat_dir, {"probes": {}, "failures": {}})
+            self.assertFalse(app_module._is_hevc_source(movie))
+            with open(os.path.join(self.compat_dir, keys[movie] + ".mp4"), "wb") as f:
+                f.write(b"compat")
+            self.assertTrue(app_module._is_hevc_source(movie))
+            # 同名替换后，旧 probe 与旧缓存都不能影响新原片。
+            save_state(self.compat_dir, {"probes": probes, "failures": {}})
+            with open(os.path.join(self.media_root, movie), "ab") as f:
+                f.write(b"new")
+            self.assertFalse(app_module._is_hevc_source(movie))
 
     def test_api_immersive_items_schema_and_detail_media_rules(self):
         # 条目 1：视频（应输出 /media/... 与 /compat/...，排除 _thumb.jpg）
@@ -317,6 +385,184 @@ class ImmersiveRoutesTest(unittest.TestCase):
             with self.subTest(endpoint="/immersive", qs=qs):
                 resp = self.client.get(f"/immersive?{qs}")
                 self.assertEqual(resp.status_code, 200)
+
+    # ─── 6. 沉浸式跟着首页筛选流 + sort=posted / sort=created ────
+    def test_immersive_follows_filters_and_posted_sort(self):
+        # 构造不同平台/媒体/作者/关键词/发布时间（含相等值、空串、NULL）
+        self._add_item(
+            item_id=1, platform="xhs", title="猫视频A", author_name="甲",
+            media_type="video", post_date="2026-12-20", created_at="2026-12-01 10:00:00",
+        )
+        self._add_item(
+            item_id=2, platform="xhs", title="猫图文B", author_name="甲",
+            media_type="image", post_date="2026-12-15", created_at="2026-12-02 10:00:00",
+        )
+        self._add_item(
+            item_id=3, platform="douyin", title="猫视频C", author_name="乙",
+            media_type="video", post_date="2026-12-10", created_at="2026-12-03 10:00:00",
+        )
+        self._add_item(
+            item_id=4, platform="xhs", title="猫视频D", author_name="甲",
+            media_type="video", post_date="", created_at="2026-12-04 10:00:00",
+        )
+        self._add_item(
+            item_id=5, platform="xhs", title="猫视频E", author_name="甲",
+            media_type="video", post_date=None, created_at="2026-12-05 10:00:00",
+        )
+        self._add_item(
+            item_id=6, platform="xhs", title="猫视频F", author_name="甲",
+            media_type="video", post_date="2026-12-12", created_at="2026-12-06 10:00:00",
+        )
+        self._add_item(
+            item_id=7, platform="xhs", title="猫视频G", author_name="甲",
+            media_type="video", post_date="2026-12-12", created_at="2026-12-06 10:00:00",
+        )
+        self._add_item(
+            item_id=8, platform="douyin", title="狗视频H", author_name="乙",
+            media_type="video", post_date="2026-12-25", created_at="2026-12-07 10:00:00",
+        )
+        for fid in (1, 6, 8):
+            db.add_favorite(fid)
+
+        # /immersive 带筛选不传 start：命中筛选排序流首条（xhs + video + sort=posted -> id=1）
+        r_page = self.client.get("/immersive?platform=xhs&media=video&sort=posted&evil=1&mode=manage")
+        self.assertEqual(r_page.status_code, 200)
+        html = r_page.get_data(as_text=True)
+        self.assertIn('data-id="1"', html)
+        m_filter = re.search(r'<script id="immFilterData"[^>]*>(.*?)</script>', html, flags=re.S)
+        self.assertIsNotNone(m_filter)
+        self.assertEqual(
+            json.loads(m_filter.group(1)),
+            {"platform": "xhs", "media": "video", "sort": "posted"},
+        )
+        self.assertNotIn("evil", m_filter.group(1))
+        self.assertNotIn("mode", m_filter.group(1))
+
+        # start 指向不符合当前筛选的条目（id=8 是 douyin）时回退到筛选流首条（id=1）
+        r_mismatch = self.client.get("/immersive?start=8&platform=xhs&media=video&sort=posted")
+        self.assertEqual(r_mismatch.status_code, 200)
+        self.assertIn('data-id="1"', r_mismatch.get_data(as_text=True))
+
+        # 筛选无结果时安全空态 200
+        r_none = self.client.get("/immersive?platform=nonexistent")
+        self.assertEqual(r_none.status_code, 200)
+        self.assertIn("暂无可浏览的收藏", r_none.get_data(as_text=True))
+
+        # sort=posted 全流顺序应与 db.query_items(sort="posted") 严格一致
+        expected_all, _ = db.query_items(
+            platform="xhs", media="video", sort="posted", page=1, per_page=50
+        )
+        expected_ids = [it["id"] for it in expected_all]
+        self.assertEqual(expected_ids, [1, 7, 6, 5, 4])
+
+        # 无 anchor 拉取首段
+        r_head = self.client.get("/api/immersive/items?platform=xhs&media=video&sort=posted&limit=10")
+        self.assertEqual(r_head.status_code, 200)
+        self.assertEqual([it["id"] for it in r_head.get_json()["items"]], expected_ids)
+
+        # 逐条向后（dir=next）走完整条 sort=posted 流（含相等 post_date、NULL、空串边界）
+        walked_next = [expected_ids[0]]
+        cur = expected_ids[0]
+        while True:
+            resp = self.client.get(
+                f"/api/immersive/items?anchor={cur}&dir=next&limit=1&platform=xhs&media=video&sort=posted"
+            )
+            self.assertEqual(resp.status_code, 200)
+            chunk = resp.get_json()["items"]
+            if not chunk:
+                break
+            cur = chunk[0]["id"]
+            walked_next.append(cur)
+        self.assertEqual(walked_next, expected_ids)
+
+        # 逐条向前（dir=prev）从最末空串 post_date 条目倒走回首条
+        walked_prev = [expected_ids[-1]]
+        cur = expected_ids[-1]
+        while True:
+            resp = self.client.get(
+                f"/api/immersive/items?anchor={cur}&dir=prev&limit=1&platform=xhs&media=video&sort=post"
+            )
+            self.assertEqual(resp.status_code, 200)
+            chunk = resp.get_json()["items"]
+            if not chunk:
+                break
+            cur = chunk[0]["id"]
+            walked_prev.append(cur)
+        self.assertEqual(walked_prev, list(reversed(expected_ids)))
+
+        # q + author + fav 联合筛选
+        r_fav = self.client.get("/api/immersive/items?q=猫&author=甲&fav=1&limit=10")
+        self.assertEqual(r_fav.status_code, 200)
+        self.assertEqual([it["id"] for it in r_fav.get_json()["items"]], [6, 1])
+
+        # fav=1 流中取消收藏当前 anchor 后，仍可按该 anchor 顺利拉取下一条收藏（不 404）
+        db.remove_favorite(6)
+        r_fav_after = self.client.get("/api/immersive/items?anchor=6&dir=next&fav=1&limit=4")
+        self.assertEqual(r_fav_after.status_code, 200)
+        self.assertEqual([it["id"] for it in r_fav_after.get_json()["items"]], [1])
+
+    def test_immersive_sort_created_follows_created_at_then_id(self):
+        self._add_item(item_id=1, title="旧ID新入库", created_at="2026-12-10 10:00:00")
+        self._add_item(item_id=2, title="中入库A", created_at="2026-12-05 10:00:00")
+        self._add_item(item_id=3, title="中入库B", created_at="2026-12-05 10:00:00")
+        self._add_item(item_id=4, title="最旧入库", created_at="2026-12-01 10:00:00")
+
+        # 显式 sort=created 按 created_at DESC, id DESC -> [1, 3, 2, 4]
+        r_all = self.client.get("/api/immersive/items?sort=created&limit=10")
+        self.assertEqual([it["id"] for it in r_all.get_json()["items"]], [1, 3, 2, 4])
+
+        r_next = self.client.get("/api/immersive/items?anchor=3&dir=next&sort=created&limit=4")
+        self.assertEqual([it["id"] for it in r_next.get_json()["items"]], [2, 4])
+
+        r_prev = self.client.get("/api/immersive/items?anchor=2&dir=prev&sort=created&limit=4")
+        self.assertEqual([it["id"] for it in r_prev.get_json()["items"]], [3, 1])
+
+        # 不传 sort 时保持原行为：全库按 id 倒序 -> [4, 3, 2, 1]
+        r_default = self.client.get("/api/immersive/items?limit=10")
+        self.assertEqual([it["id"] for it in r_default.get_json()["items"]], [4, 3, 2, 1])
+
+    # ─── 7. POST /api/view/<id> 浏览历史接口 ─────────────────────
+    def test_api_view_records_history_post_only_and_404(self):
+        self._add_item(item_id=10, title="历史测试条目")
+
+        # 禁止 GET（防止浏览器预取误记）
+        r_get = self.client.get("/api/view/10")
+        self.assertEqual(r_get.status_code, 405)
+        self.assertEqual(db.get_history(), [])
+
+        # 不存在的 id 返回 404 且不写入 history
+        r_404 = self.client.post("/api/view/999999")
+        self.assertEqual(r_404.status_code, 404)
+        self.assertFalse(r_404.get_json()["ok"])
+        self.assertEqual(db.get_history(), [])
+
+        # 正常 POST 写入历史；重复调用幂等不重复行
+        r_ok1 = self.client.post("/api/view/10")
+        self.assertEqual(r_ok1.status_code, 200)
+        self.assertEqual(r_ok1.get_json(), {"ok": True})
+        r_ok2 = self.client.post("/api/view/10")
+        self.assertEqual(r_ok2.status_code, 200)
+
+        hist = db.get_history()
+        self.assertEqual([h["id"] for h in hist], [10])
+
+    # ─── 8. 沉浸页样式版本号、轻点暂停、进度条与历史记录前端契约 ──
+    def test_immersive_page_css_version_pause_progress_and_view_contract(self):
+        self._add_item(
+            item_id=1, title="视频体验测试", local_path="douyin/2026-12-20/v1",
+            media_type="video", files=("v.mp4",),
+        )
+        resp = self.client.get("/immersive")
+        self.assertEqual(resp.status_code, 200)
+        html = resp.get_data(as_text=True)
+        self.assertRegex(html, r'/static/css/main\.css\?v=[^"\']+')
+        self.assertIn('id="immSoundPill"', html)
+        self.assertNotIn("静音 · 点视频开声", html)
+        self.assertIn('id="immPauseIc"', html)
+        self.assertIn('id="immProgress"', html)
+        self.assertIn('id="immProgressBar"', html)
+        self.assertIn("toggleActiveVideoPlay", html)
+        self.assertIn("/api/view/", html)
 
 
 if __name__ == "__main__":

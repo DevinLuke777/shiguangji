@@ -9,7 +9,7 @@
       <span class="brand-name">拾光集</span>
     </a>
     <div class="hrow-actions">
-      <a class="sbtn imm-btn" href="/immersive" title="沉浸浏览" aria-label="沉浸浏览">{{ icon('expand') }}</a>
+      <a class="sbtn imm-btn" href="{{ immersive_url() }}" title="沉浸浏览" aria-label="沉浸浏览">{{ icon('expand') }}</a>
       <a class="sbtn health-btn" href="/health" title="收藏健康检查" aria-label="收藏健康检查">{{ icon('health') }}</a>
       <a class="sbtn random-btn" href="/random" title="随机看一条" aria-label="随机看一条">{{ icon('random') }}</a>
       <button type="button" class="sbtn" id="sOpen" onclick="openSearch()" {% if q %}style="display:none"{% endif %} aria-label="搜索">{{ icon('search') }}</button>
@@ -36,11 +36,14 @@
     {% for p in platforms %}
     <button type="button" class="chip {% if platform==p %}active{% endif %}" data-href="{{ index_url(platform=p) }}" onclick="location.href=this.dataset.href" aria-pressed="{{ 'true' if platform==p else 'false' }}">{{ '推特' if p == 'X' else p }}</button>
     {% endfor %}
+    <span class="filter-sep" aria-hidden="true"></span>
+    <a class="chip media-chip{% if media == 'video' %} active{% endif %}" href="{{ url_media_video }}">视频</a>
+    <a class="chip media-chip{% if media == 'image' %} active{% endif %}" href="{{ url_media_image }}">图文</a>
     <a class="chip fav-chip{% if fav %} active{% endif %}" href="{{ url_fav_toggle }}">{{ icon('star') }} 特别收藏</a>
   </div>
 </div>
 <div class="stat-bar">
-    <span>共 {{ total }} 条收藏{% if fav %} · 特别收藏{% endif %}{% if author %} · 作者 {{ author }}{% endif %}{% if total > per_page %}<span id="statPage"> · 第 {{ page }}/{{ total_pages }} 页</span>{% endif %}</span>
+    <span>共 {{ total }} 条收藏{% if media == 'video' %} · 视频{% elif media == 'image' %} · 图文{% endif %}{% if fav %} · 特别收藏{% endif %}{% if author %} · 作者 {{ author }}{% endif %}{% if total > per_page %}<span id="statPage"> · 第 {{ page }}/{{ total_pages }} 页</span>{% endif %}</span>
     <span class="seg">
       <a class="seg-btn {% if sort=='created' %}on{% endif %}" href="{{ url_created }}">最新采集</a>
       <a class="seg-btn {% if sort=='posted' %}on{% endif %}" href="{{ url_posted }}">最新发布</a>
@@ -48,7 +51,7 @@
 </div>
 
 {% if not items %}
-<div class="no-result">没有找到内容<span class="tip">{% if q %}换个关键词试试{% elif fav %}可在详情页加入特别收藏{% elif platform or author %}试试其他筛选条件{% else %}粘贴链接，收藏第一条内容{% endif %}</span></div>
+<div class="no-result">没有找到内容<span class="tip">{% if q %}换个关键词试试{% elif fav %}可在详情页加入特别收藏{% elif platform or author or media %}试试其他筛选条件{% else %}粘贴链接，收藏第一条内容{% endif %}</span></div>
 {% endif %}
 
 {% if mode == 'manage' %}
@@ -79,7 +82,7 @@
     <span class="when">{% if not platform %}{{ '推特' if it['platform'] == 'X' else it['platform'] }}{% if it['created_at'] %} · {% endif %}{% endif %}{{ it['created_at'][:10] if it['created_at'] else '' }}</span>
   </div>
 </a>
-{% if mode != 'manage' %}<a class="imm-go" href="/immersive?start={{ it['id'] }}" data-imm="{{ it['id'] }}" title="沉浸浏览" aria-label="从此条开始沉浸浏览">{{ icon('expand') }}</a>
+{% if mode != 'manage' %}<a class="imm-go" href="{{ immersive_url(start=it['id']) }}" data-imm="{{ it['id'] }}" title="沉浸浏览" aria-label="从此条开始沉浸浏览">{{ icon('expand') }}</a>
 <button type="button" class="card-menu-btn" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false" aria-controls="cardMenu">
   <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
     <circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>
@@ -132,7 +135,7 @@
   function relayout(force){
     var wrap=document.querySelector('.masonry'); if(!wrap) return;
     var w=window.innerWidth;
-    var n = (w>=640) ? 2 : 1;
+    var n = w>=1800 ? 6 : w>=1400 ? 5 : w>=1100 ? 4 : w>=768 ? 3 : w>=640 ? 2 : 1;
     var curCols=[].slice.call(wrap.querySelectorAll(':scope > .col'));
     if(!force && wrap.dataset.cols===String(n) && curCols.length===n) return;
     wrap.dataset.cols=String(n);
@@ -288,8 +291,13 @@ bindCoverImgs(document);
       if(go&&wrap.contains(go)){
         e.preventDefault(); e.stopPropagation();
         saveScrollPos();
-        var iid=go.getAttribute('data-imm')||'';
-        location.href='/immersive'+(iid?('?start='+encodeURIComponent(iid)):'');
+        var href=go.getAttribute('href');
+        if(href){
+          location.href=href;
+        }else{
+          var iid=go.getAttribute('data-imm')||'';
+          location.href='/immersive'+(iid?('?start='+encodeURIComponent(iid)):'');
+        }
         return;
       }
       var card=e.target&&e.target.closest?e.target.closest('a.card'):null;
@@ -601,7 +609,8 @@ bindCoverImgs(document);
     trigger = button;
     button.setAttribute('aria-expanded', 'true');
     updateFav(entry);
-    menu.querySelector('[data-action="immersive"]').href = '/immersive?start=' + encodeURIComponent(data.id);
+    const immGo = entry.querySelector('.imm-go');
+    menu.querySelector('[data-action="immersive"]').href = (immGo && immGo.getAttribute('href')) || ('/immersive?start=' + encodeURIComponent(data.id));
     author.hidden = !data.author.trim();
     author.href = '/?author=' + encodeURIComponent(data.author);
     copy.hidden = !data.orig.trim();

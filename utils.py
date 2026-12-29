@@ -84,6 +84,33 @@ def sanitize_filename(name: str, max_len: int = 60) -> str:
     return s[:max_len]
 
 
+def iter_unique_dir_candidates(parent_dir: str, name: str, max_attempts: int = 1000):
+    """依次生成不重名的候选归档子目录路径：name、name_2、name_3…（不创建目录）。"""
+    safe = (name or "").strip().replace("/", "／").replace("\\", "＼")
+    if not safe or safe in (".", ".."):
+        safe = f"item_{int(time.time())}"
+    yield os.path.join(parent_dir, safe)
+    for suffix in range(2, max_attempts + 2):
+        yield os.path.join(parent_dir, f"{safe}_{suffix}")
+
+
+def make_unique_dir(parent_dir: str, name: str, max_attempts: int = 1000) -> str:
+    """在 parent_dir 下原子创建不重名的归档子目录（冲突时自动避让为 name_2、name_3…）。
+
+    使用 os.mkdir 原子占位，绝不覆盖或合并已有目录；返回最终创建的目录路径。
+    """
+    os.makedirs(parent_dir, exist_ok=True)
+    for cand in iter_unique_dir_candidates(parent_dir, name, max_attempts=max_attempts):
+        try:
+            os.mkdir(cand)
+            return cand
+        except FileExistsError:
+            continue
+    raise FileExistsError(
+        f"无法在 {parent_dir} 下为 {name!r} 分配不冲突目录（已尝试 {max_attempts} 次）"
+    )
+
+
 def is_video(filename: str) -> bool:
     """判断是否为视频文件"""
     return filename.lower().endswith(VIDEO_EXT)
@@ -92,6 +119,27 @@ def is_video(filename: str) -> bool:
 def is_image(filename: str) -> bool:
     """判断是否为图片文件"""
     return filename.lower().endswith(IMAGE_EXT)
+
+
+def split_item_media(files):
+    """按原顺序分出图片、独立视频和 Live 配对（视频路径 → 图片路径）。"""
+    images = [f for f in files if is_image(f)]
+    by_stem = {os.path.splitext(f)[0]: f for f in images}
+    videos, lives = [], {}
+    for f in files:
+        if not is_video(f):
+            continue
+        stem, ext = os.path.splitext(f)
+        image = by_stem.get(stem)
+        if not image and ext.lower() in (".mp4", ".mov"):
+            # worker 转成同名 MOV 之前，标题_liveN.mp4 对应标题_N.jpg。
+            paired = re.sub(r"_live([1-9]\d*)\Z", r"_\1", stem, flags=re.I)
+            image = by_stem.get(paired)
+        if image:
+            lives[f] = image
+        else:
+            videos.append(f)
+    return images, videos, lives
 
 
 def list_item_files(rel_path: str) -> List[str]:
@@ -108,14 +156,18 @@ def list_item_files(rel_path: str) -> List[str]:
         return []
     if not os.path.isdir(d):
         return []
+    return [os.path.join(rel_path, f).replace("\\", "/") for f in list_item_names(d, MEDIA_ROOT)]
 
+
+def list_item_names(d, media_root) -> List[str]:
+    """已定位目录的可见文件名，供入库、页面与转码共用。"""
     import stat
     from pathlib import Path
 
     def natural_key(s: str):
         return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', s)]
 
-    dir_name = os.path.basename(d) if d != str(Path(MEDIA_ROOT).resolve()) else ""
+    dir_name = os.path.basename(d) if Path(d) != Path(media_root).resolve() else ""
 
     def _is_allowed_dot_mp4(name: str) -> bool:
         if not dir_name.startswith(".") or name.startswith(("..", "._")):
@@ -135,7 +187,7 @@ def list_item_files(rel_path: str) -> List[str]:
             continue
         if f.startswith(".") and not _is_allowed_dot_mp4(f):
             continue
-        files.append(os.path.join(rel_path, f).replace("\\", "/"))
+        files.append(f)
     return files
 
 

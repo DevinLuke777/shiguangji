@@ -14,7 +14,6 @@ import argparse
 import json
 import logging
 import os
-import re
 import sqlite3
 import stat
 import subprocess
@@ -22,6 +21,7 @@ import sys
 import time
 import urllib.parse
 from contextlib import closing
+from fractions import Fraction
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -114,7 +114,8 @@ def _find_items_table(conn: sqlite3.Connection) -> Tuple[str, set]:
     raise RuntimeError(f"数据库中未找到含 id/local_path 的条目表: {tables}")
 
 
-def iter_db_video_items(db_path: str, item_id: Optional[int] = None) -> List[Tuple[int, str]]:
+def iter_db_video_items(db_path: str, item_id: Optional[int] = None, *,
+                        include_all: bool = False) -> List[Tuple[int, str]]:
     """
     只读打开 SQLite，返回 [(item_id, local_path), ...]。
     - 指定 item_id 时精确查询该条目（不限 media_type，方便手动处理 Live 图等）。
@@ -128,7 +129,7 @@ def iter_db_video_items(db_path: str, item_id: Optional[int] = None) -> List[Tup
         if item_id is not None:
             sql = f'SELECT id, local_path FROM "{tbl}" WHERE id = ?'
             rows = conn.execute(sql, (int(item_id),)).fetchall()
-        elif "media_type" in cols:
+        elif not include_all and "media_type" in cols:
             sql = (
                 f'SELECT id, local_path FROM "{tbl}" '
                 "WHERE media_type = 'video' AND local_path IS NOT NULL AND local_path != '' "
@@ -146,61 +147,87 @@ def iter_db_video_items(db_path: str, item_id: Optional[int] = None) -> List[Tup
 
 
 # ── 目录内候选视频扫描 ────────────────────────────────
-def _natural_key(s: str):
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
-
-
-def list_candidate_videos(media_root: str, local_path: str) -> List[Tuple[str, str]]:
-    """
-    列出条目目录内的 .mp4/.mov 普通文件，返回 [(relpath, full_path), ...]。
-    防路径越界，遵循与 utils.list_item_files 一致的隐藏文件/点目录规则。
-    """
+def list_candidate_videos(media_root: str, local_path: str, *, include_live: bool = True,
+                          strict: bool = False) -> List[Tuple[str, str]]:
+    """列出根目录内的 mp4/mov。清理时向上传递读盘错误，避免把未读到的源当成已删除。"""
     if not media_root or not local_path:
         return []
     root = Path(media_root).resolve()
     try:
         d = (root / local_path).resolve()
         d.relative_to(root)
-    except (ValueError, OSError):
+        names = utils.list_item_names(d, root)
+    except (ValueError, FileNotFoundError, NotADirectoryError):
         return []
-    if not d.is_dir():
-        return []
-
-    dir_name = d.name if d != root else ""
-
-    def _is_allowed_dot_mp4(name: str) -> bool:
-        if not dir_name.startswith(".") or name.startswith(("..", "._")):
-            return False
-        stem, ext = os.path.splitext(name)
-        if stem != dir_name or ext.lower() != ".mp4":
-            return False
-        try:
-            st = os.lstat(d / name)
-        except OSError:
-            return False
-        return stat.S_ISREG(st.st_mode) and st.st_size > 0
-
-    try:
-        names = sorted(os.listdir(d), key=_natural_key)
     except OSError:
+        if strict:
+            raise
         return []
 
-    out: List[Tuple[str, str]] = []
+    if not include_live:
+        # 存量条目也可能被标成 video，自动扫描只处理未配对的主视频。
+        names = [n for n in names if not utils.is_image(n) or (d / n).is_file()]
+        _, names, _ = utils.split_item_media(names)
+    out = []
     for name in names:
-        if name == "_thumb.jpg":
-            continue
-        if name.startswith(".") and not _is_allowed_dot_mp4(name):
-            continue
         if not name.lower().endswith(COMPAT_VIDEO_EXTS):
             continue
         try:
             full = (d / name).resolve()
             rel = full.relative_to(root).as_posix()
-        except (ValueError, OSError):
+            if stat.S_ISREG(full.stat().st_mode):
+                out.append((rel, str(full)))
+        except (ValueError, FileNotFoundError, NotADirectoryError):
             continue
-        if full.is_file():
-            out.append((rel, str(full)))
+        except OSError:
+            if strict:
+                raise
     return out
+
+
+def prune_stale_cache(db_path: str, media_root: str, cache_dir: str, state: dict) -> bool:
+    """在转码锁内按全库源文件快照回收缓存，返回 state 是否需要保存。"""
+    valid = set()
+    try:
+        if not os.path.isdir(media_root):
+            log.warning("媒体根目录不可用，跳过缓存清理")
+            return False
+        # --id 也能生成 Live 缓存，不能按本轮的 id、limit 或自动扫描范围缩小保护集。
+        for _, local_path in iter_db_video_items(db_path, include_all=True):
+            for rel, full in list_candidate_videos(media_root, local_path, strict=True):
+                st = os.stat(full)
+                valid.add(utils.compat_cache_key(rel, st.st_size, st.st_mtime_ns))
+    except (OSError, sqlite3.Error, RuntimeError, ValueError) as e:
+        log.warning("无法完整枚举源文件，跳过缓存清理: %s", e)
+        return False
+
+    removed = 0
+    try:
+        with os.scandir(cache_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.endswith((".mp4", ".part")):
+                    continue
+                key = name.removesuffix(".part").removesuffix(".mp4")
+                if key in valid:
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        os.unlink(entry.path)
+                        removed += 1
+                except OSError as e:
+                    log.warning("删除陈旧缓存失败 %s: %s", name, e)
+    except OSError as e:
+        log.warning("读取缓存目录失败: %s", e)
+
+    dirty = False
+    for records in (state["probes"], state["failures"]):
+        for key in records.keys() - valid:
+            del records[key]
+            dirty = True
+    if removed:
+        log.info("已清理 %d 个陈旧缓存文件", removed)
+    return dirty
 
 
 # ── ffprobe 探测 ──────────────────────────────────────
@@ -220,8 +247,29 @@ def _extract_rotation(stream: dict) -> int:
     return 0
 
 
+def _source_bitrate(stream: dict) -> int:
+    # 只取所选视频流，避免把音频和容器开销算入视频预算。
+    try:
+        rate = int(stream.get("bit_rate") or 0)
+        if rate > 0:
+            return rate
+    except (TypeError, ValueError, OverflowError):
+        pass
+    # 无码率时按每像素每帧约 0.07 bit 粗估（720p30 约 1.94 Mbps）。
+    # 优先平均帧率，变帧率视频的标称帧率可能偏高。
+    for field in ("avg_frame_rate", "r_frame_rate"):
+        try:
+            fps = Fraction(str(stream.get(field)))
+            width, height = int(stream.get("width")), int(stream.get("height"))
+            if fps > 0 and width > 0 and height > 0:
+                return int(width * height * fps * 7 / 100)
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+            continue
+    return 0
+
+
 def probe_video(full_path: str, ffprobe_bin: Optional[str] = None) -> dict:
-    """用 ffprobe 获取视频流编码、分辨率、旋转角与是否存在音轨。"""
+    """用 ffprobe 获取视频流编码、码率、分辨率、旋转角与是否存在音轨。"""
     cmd = [
         ffprobe_bin or FFPROBE_BIN,
         "-v", "error",
@@ -254,6 +302,7 @@ def probe_video(full_path: str, ffprobe_bin: Optional[str] = None) -> dict:
     if v_stream is None:
         return {
             "video_codec": "",
+            "bit_rate": 0,
             "video_index": None,
             "width": 0,
             "height": 0,
@@ -263,6 +312,7 @@ def probe_video(full_path: str, ffprobe_bin: Optional[str] = None) -> dict:
 
     return {
         "video_codec": str(v_stream.get("codec_name") or "").lower(),
+        "bit_rate": _source_bitrate(v_stream),
         "video_index": v_stream.get("index"),
         "width": int(v_stream.get("width") or 0),
         "height": int(v_stream.get("height") or 0),
@@ -315,7 +365,13 @@ def build_ffmpeg_commands(
 
     common_head = [ff, "-y", "-nostdin", "-hide_banner", "-loglevel", "error"]
     map_args = ["-map", video_map] + (["-map", "0:a:0"] if has_audio else [])
-    bitrate_args = ["-b:v", "4M", "-maxrate", "6M", "-bufsize", "8M"]
+    # 平均目标不超过源码率或 4 Mbps，沿用 1.5 倍峰值、2 秒缓冲的比例。
+    # 缺少可靠码率和帧率时保留原来的 4M/6M/8M。
+    rate = _source_bitrate(probe)
+    if 0 < rate < 4_000_000:
+        bitrate_args = ["-b:v", str(rate), "-maxrate", str(rate * 3 // 2), "-bufsize", str(rate * 2)]
+    else:
+        bitrate_args = ["-b:v", "4M", "-maxrate", "6M", "-bufsize", "8M"]
     audio_args = ["-c:a", "aac", "-b:a", "128k"] if has_audio else ["-an"]
     out_args = ["-movflags", "+faststart", "-f", "mp4", part_path]
 
@@ -479,11 +535,15 @@ def run_transcode(
 
     try:
         items = iter_db_video_items(db_path, item_id=item_id)
+        if not dry_run:
+            state_dirty = prune_stale_cache(db_path, media_root, cache_dir, state)
         for iid, local_path in items:
             if attempted >= limit:
                 break
             stats["scanned_items"] += 1
-            for relpath, full_path in list_candidate_videos(media_root, local_path):
+            for relpath, full_path in list_candidate_videos(
+                media_root, local_path, include_live=item_id is not None
+            ):
                 if attempted >= limit:
                     break
                 stats["scanned_files"] += 1
@@ -512,6 +572,8 @@ def run_transcode(
                     isinstance(cached_probe, dict)
                     and cached_probe.get("size") == st.st_size
                     and cached_probe.get("mtime_ns") == st.st_mtime_ns
+                    # 只为待转码的旧 HEVC 记录补探测，避免重扫所有 H.264。
+                    and (cached_probe.get("video_codec") != "hevc" or "bit_rate" in cached_probe)
                 ):
                     probe = cached_probe
                     stats["probe_cached"] += 1
@@ -539,6 +601,7 @@ def run_transcode(
                         "size": st.st_size,
                         "mtime_ns": st.st_mtime_ns,
                         "video_codec": probe["video_codec"],
+                        "bit_rate": probe.get("bit_rate", 0),
                         "video_index": probe["video_index"],
                         "width": probe["width"],
                         "height": probe["height"],

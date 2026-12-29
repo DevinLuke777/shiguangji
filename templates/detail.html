@@ -22,33 +22,12 @@
     {% if it['content'] %}<div class="content">{{ it['content'] }}</div>{% endif %}
 
     <div class="media-area">
-      {% set ns = namespace(imgs=[], vids=[], lives=[]) %}
-      {% set ns.img_basenames = [] %}
-      {% for f in files %}
-        {% if f.lower().endswith(('.mp4','.mov','.mkv','.webm')) %}
-          {# 判断是否 live 视频：有同名图片（basename 相同，扩展名不同）#}
-          {% set bname = f.rsplit('.', 1)[0] %}
-          {% set has_img = namespace(val=false) %}
-          {% for ff in files %}
-            {% if ff.rsplit('.', 1)[0] == bname and ff.lower().endswith(('.jpg','.jpeg','.png','.webp','.gif')) %}
-              {% set has_img.val = true %}
-            {% endif %}
-          {% endfor %}
-          {% if has_img.val %}
-            {% set ns.lives = ns.lives + [f] %}
-          {% else %}
-            {% set ns.vids = ns.vids + [f] %}
-          {% endif %}
-        {% elif f.lower().endswith(('.jpg','.jpeg','.png','.webp','.gif')) %}
-          {% set ns.imgs = ns.imgs + [f] %}
-          {% set ns.img_basenames = ns.img_basenames + [f.rsplit('.', 1)[0]] %}
-        {% endif %}
-      {% endfor %}
+      {% set ns = namespace(imgs=images, vids=videos, lives=lives) %}
       {% for f in ns.vids %}
       <div class="video-wrap">
         <video controls preload="metadata" playsinline
                src="{{ url_for('media', relpath=f) }}"
-               data-compat="{{ url_for('compat', relpath=f) }}"
+               {% if f in hevc_files %}data-compat="{{ url_for('compat', relpath=f) }}"{% endif %}
                data-pid="{{ it['id'] }}"></video>
         <div class="vctrl">
           <select class="vbtn" aria-label="播放倍速" onclick="vSpeed(this)" onchange="vSpeed(this)" data-rate="1">
@@ -67,16 +46,13 @@
       <div class="img-grid">
         {% for f in ns.imgs %}
         {% set img_idx = loop.index0 %}
-        {% set bname = f.rsplit('.', 1)[0] %}
-        {% set mt = namespace(v=none) %}
-        {% for lv in ns.lives %}
-          {% if lv.rsplit('.', 1)[0] == bname %}{% set mt.v = lv %}{% endif %}
-        {% endfor %}
-        <div class="grid-item{% if mt.v %} has-live{% endif %}"
-             {% if mt.v %}data-live="{{ url_for('media', relpath=mt.v) }}"{% endif %}
+        {% set live = live_by_image.get(f) %}
+        <div class="grid-item{% if live %} has-live{% endif %}"
+             {% if live %}data-live="{{ url_for('media', relpath=live) }}"{% endif %}
+             {% if live in hevc_files %}data-compat="{{ url_for('compat', relpath=live) }}"{% endif %}
              onclick="openLb({{ img_idx }})">
           <img src="{{ url_for('media', relpath=f) }}" loading="lazy" decoding="async">
-          {% if mt.v %}<span class="live-badge">Live</span>{% endif %}
+          {% if live %}<span class="live-badge">Live</span>{% endif %}
         </div>
         {% endfor %}
       </div>
@@ -88,10 +64,10 @@
         <p class="live-hint" id="liveHint" style="display:none"></p>
         {% for f in ns.lives %}
         <div class="video-wrap live-wrap" style="display:inline-block;width:150px;margin:4px 6px 4px 0">
-          <video preload="metadata" playsinline loop muted controls
+          <video preload="none" playsinline loop muted controls
                  style="width:100%;height:auto;border-radius:10px"
                  src="{{ url_for('media', relpath=f) }}"
-                 data-compat="{{ url_for('compat', relpath=f) }}"
+                 {% if f in hevc_files %}data-compat="{{ url_for('compat', relpath=f) }}"{% endif %}
                  data-pid="{{ it['id'] }}_live{{ loop.index }}"></video>
         </div>
         {% endfor %}
@@ -111,6 +87,22 @@
       </form>
     </div>
   </div>
+  {% if prev_item or next_item %}
+  <nav class="detail-nav" aria-label="相邻条目">
+    {% if prev_item %}
+    <a class="detail-nav-link prev" href="/item/{{ prev_item['id'] }}" title="{{ prev_item['title'] or '无标题' }}">
+      <span class="detail-nav-dir">← 上一条</span>
+      <span class="detail-nav-title">{{ prev_item['title'] or '无标题' }}</span>
+    </a>
+    {% endif %}
+    {% if next_item %}
+    <a class="detail-nav-link next" href="/item/{{ next_item['id'] }}" title="{{ next_item['title'] or '无标题' }}">
+      <span class="detail-nav-dir">下一条 →</span>
+      <span class="detail-nav-title">{{ next_item['title'] or '无标题' }}</span>
+    </a>
+    {% endif %}
+  </nav>
+  {% endif %}
 </div>
 
 {% if ns.imgs %}
@@ -582,52 +574,84 @@ function _showCompatHint(v){
     wrap.appendChild(p);
   }
 }
-// 双击全屏（单击交给原生 controls，避免抢事件导致「点播放→立刻暂停」）
-document.querySelectorAll('.video-wrap video').forEach(function(v){
-  var origSrc=v.getAttribute('src')||'';
-  var compatSrc=v.dataset.compat||'';
-  var triedOrig=false;
-  var triedCompat=false;
-  if(compatSrc){
-    v.addEventListener('error',function(){
-      if(!triedCompat){
-        triedCompat=true;
-        v.src=compatSrc;
-        v.load();
-        return;
-      }
-      if(!triedOrig&&origSrc){
-        triedOrig=true;
-        v.src=origSrc;
-        v.load();
-        return;
-      }
-      _showCompatHint(v);
-    });
-    v.addEventListener('loadedmetadata',function(){
-      if(v.videoWidth===0&&v.videoHeight===0){
-        if(!triedCompat){
-          triedCompat=true;
-          v.src=compatSrc;
-          v.load();
-        }else{
-          _showCompatHint(v);
-        }
-      }
-    });
-    if(!_canPlayHevc){
-      triedCompat=true;
-      v.src=compatSrc;
-      v.load();
-    }else{
-      triedOrig=true;
-      if(v.error){
-        triedCompat=true;
-        v.src=compatSrc;
-        v.load();
-      }
+// 只有服务端确认的 HEVC 才带兼容地址，原片和兼容片各尝试一次。
+function bindHevcPlayback(v,origSrc,compatSrc){
+  if(!compatSrc) return;
+  var fallback=_canPlayHevc ? compatSrc : origSrc;
+  function retry(){
+    if(!fallback){_showCompatHint(v);return;}
+    v.src=fallback;
+    fallback='';
+    v.load();
+  }
+  v.addEventListener('error',retry);
+  v.addEventListener('loadedmetadata',function(){
+    if(v.videoWidth===0&&v.videoHeight===0) retry();
+  });
+  if(!_canPlayHevc){
+    v.src=compatSrc;
+    v.load();
+  }else if(v.error){
+    retry();
+  }
+}
+// 播放进度缓存（localStorage vp_* 仅保留最近 200 条）
+var VP_MAX_ENTRIES=200;
+function readVpTime(raw){
+  if(!raw) return 0;
+  if(raw.charAt(0)==='{'){
+    try{
+      var obj=JSON.parse(raw);
+      return parseFloat(obj&&obj.t)||0;
+    }catch(_){
+      return 0;
     }
   }
+  return parseFloat(raw)||0;
+}
+function pruneVpCache(maxEntries){
+  try{
+    var items=[];
+    for(var i=0;i<localStorage.length;i++){
+      var k=localStorage.key(i);
+      if(!k||k.indexOf('vp_')!==0) continue;
+      var raw=localStorage.getItem(k)||'';
+      var ts=0;
+      if(raw.charAt(0)==='{'){
+        try{
+          var obj=JSON.parse(raw);
+          ts=Number(obj&&obj.u)||0;
+        }catch(_){ts=0;}
+      }
+      var num=parseInt(k.slice(3),10)||0;
+      items.push({k:k,u:ts,id:num});
+    }
+    if(items.length<=maxEntries) return;
+    items.sort(function(a,b){
+      if(a.u!==b.u) return a.u-b.u;
+      if(a.id!==b.id) return a.id-b.id;
+      return a.k<b.k?-1:(a.k>b.k?1:0);
+    });
+    var drop=items.length-maxEntries;
+    for(var j=0;j<drop;j++){
+      localStorage.removeItem(items[j].k);
+    }
+  }catch(_){}
+}
+function writeVpTime(key,sec,needPrune){
+  var payload=JSON.stringify({t:Number(sec.toFixed(1)),u:Date.now()});
+  try{
+    localStorage.setItem(key,payload);
+    if(needPrune) pruneVpCache(VP_MAX_ENTRIES);
+  }catch(_){
+    pruneVpCache(VP_MAX_ENTRIES-1);
+    try{localStorage.setItem(key,payload);}catch(__){}
+  }
+}
+
+// 双击全屏（单击交给原生 controls，避免抢事件导致「点播放→立刻暂停」）
+document.querySelectorAll('.video-wrap video').forEach(function(v){
+  bindHevcPlayback(v,v.getAttribute('src'),v.dataset.compat);
   v.addEventListener('dblclick',function(e){
     e.preventDefault();
     if(document.fullscreenElement){
@@ -636,92 +660,106 @@ document.querySelectorAll('.video-wrap video').forEach(function(v){
       v.requestFullscreen().catch(function(){});
     }
   });
-  // 记忆播放进度（localStorage）
+  // 记忆播放进度（localStorage，仅保留最新 200 条）
   var pid=v.dataset.pid;
   var key='vp_'+pid;
-  var saved=localStorage.getItem(key);
-  if(saved&&parseFloat(saved)>2){
-    v.currentTime=parseFloat(saved);
+  var savedRaw=null;
+  try{savedRaw=localStorage.getItem(key);}catch(_){}
+  var savedSec=readVpTime(savedRaw);
+  if(savedSec>2){
+    v.currentTime=savedSec;
   }
+  var pruned=false;
   v.addEventListener('timeupdate',function(){
-    localStorage.setItem(key,v.currentTime.toFixed(1));
+    writeVpTime(key,v.currentTime,!pruned);
+    pruned=true;
   });
   // 播完清进度
   v.addEventListener('ended',function(){
-    localStorage.removeItem(key);
+    try{localStorage.removeItem(key);}catch(_){}
   });
 });
 
-/* ── Live Photo 长按预览（仿小红书：长按图片→播放动效→松手停止）── */
+/* ── Live Photo 长按预览（按需加载：长按图片→加载并播放动效→松手停止）── */
 (function(){
   var liveItems=document.querySelectorAll('.grid-item.has-live');
   if(!liveItems.length) return;
-  // 预加载每个 live 视频
-  var videoCache={};
+
   liveItems.forEach(function(item){
     var src=item.dataset.live;
     if(!src) return;
     var v=document.createElement('video');
-    v.src=src;
-    v.preload='auto';
+    v.preload='none';
     v.playsInline=true;
     v.loop=true;
     v.muted=true;
     v.style.cssText='position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .15s ease;border-radius:12px';
     item.style.position='relative';
     item.appendChild(v);
-    videoCache[src]=v;
-  });
 
-  // 长按触发（移动端 touchstart，桌面端 mousedown）
-  var timers={};
-  function startPlay(item){
-    var src=item.dataset.live;
-    var v=videoCache[src];
-    if(!v) return;
-    var img=item.querySelector('img');
-    // 淡出图片，淡入视频
-    if(img) img.style.opacity='0';
-    v.style.opacity='1';
-    v.currentTime=0;
-    v.play().catch(function(){});
-    item.classList.add('playing');
-  }
-  function stopPlay(item){
-    var src=item.dataset.live;
-    var v=videoCache[src];
-    if(!v) return;
-    var img=item.querySelector('img');
-    v.pause();
-    v.style.opacity='0';
-    if(img) img.style.opacity='1';
-    item.classList.remove('playing');
-  }
+    var touchTimer=null;
+    var mouseTimer=null;
 
-  liveItems.forEach(function(item){
+    function ensureLoaded(){
+      if(v.dataset.loaded) return;
+      v.dataset.loaded='1';
+      v.preload='auto';
+      v.src=src;
+      bindHevcPlayback(v,src,item.dataset.compat);
+      if(_canPlayHevc||!item.dataset.compat){
+        v.load();
+      }
+    }
+
+    function startPlay(){
+      ensureLoaded();
+      var img=item.querySelector('img');
+      // 淡出图片，淡入视频
+      if(img) img.style.opacity='0';
+      v.style.opacity='1';
+      try{ if(v.readyState>0) v.currentTime=0; }catch(_){}
+      item.classList.add('playing');
+      var p=v.play();
+      if(p&&typeof p.then==='function'){
+        p.then(function(){
+          if(!item.classList.contains('playing')) v.pause();
+        }).catch(function(){});
+      }
+    }
+
+    function stopPlay(){
+      var img=item.querySelector('img');
+      if(v.dataset.loaded) v.pause();
+      v.style.opacity='0';
+      if(img) img.style.opacity='1';
+      item.classList.remove('playing');
+    }
+
     // 移动端：长按
-    item.addEventListener('touchstart',function(e){
-      timers[item]=setTimeout(function(){startPlay(item)},150);
+    item.addEventListener('touchstart',function(){
+      if(touchTimer) clearTimeout(touchTimer);
+      touchTimer=setTimeout(function(){touchTimer=null;startPlay();},150);
     },{passive:true});
-    item.addEventListener('touchend',function(e){
-      if(timers[item]){clearTimeout(timers[item]);delete timers[item];}
-      stopPlay(item);
+    item.addEventListener('touchend',function(){
+      if(touchTimer){clearTimeout(touchTimer);touchTimer=null;}
+      stopPlay();
     },{passive:true});
-    item.addEventListener('touchmove',function(e){
-      if(timers[item]){clearTimeout(timers[item]);delete timers[item];}
-      stopPlay(item);
+    item.addEventListener('touchmove',function(){
+      if(touchTimer){clearTimeout(touchTimer);touchTimer=null;}
+      stopPlay();
     },{passive:true});
     // 桌面端：鼠标按下
-    item.addEventListener('mousedown',function(e){
-      timers[item+'m']=setTimeout(function(){startPlay(item)},150);
+    item.addEventListener('mousedown',function(){
+      if(mouseTimer) clearTimeout(mouseTimer);
+      mouseTimer=setTimeout(function(){mouseTimer=null;startPlay();},150);
     });
-    item.addEventListener('mouseup',function(e){
-      if(timers[item+'m']){clearTimeout(timers[item+'m']);delete timers[item+'m'];}
-      stopPlay(item);
+    item.addEventListener('mouseup',function(){
+      if(mouseTimer){clearTimeout(mouseTimer);mouseTimer=null;}
+      stopPlay();
     });
-    item.addEventListener('mouseleave',function(e){
-      if(timers[item+'m']){clearTimeout(timers[item+'m']);delete timers[item+'m'];}
-      stopPlay(item);
+    item.addEventListener('mouseleave',function(){
+      if(mouseTimer){clearTimeout(mouseTimer);mouseTimer=null;}
+      stopPlay();
     });
     // 阻止长按后的上下文菜单（移动端）
     item.addEventListener('contextmenu',function(e){

@@ -163,6 +163,106 @@ class TestCompatTranscode(unittest.TestCase):
         key = utils.compat_cache_key(relpath, st.st_size, st.st_mtime_ns)
         return full, st, key
 
+    def test_live_pairing_ingest_and_automatic_scan(self):
+        import ingest
+
+        self._add_item(1, "album", "video")  # 存量误标条目
+        for name in ("title_1.JPG", "title_LIVE1.mp4", "title_2.webp", "title_2.MOV",
+                     "still.gif", "still.mp4", "_thumb.jpg", ".hidden.mp4"):
+            self._write_media("album/" + name)
+        with mock.patch.object(ingest, "MEDIA_ROOT", self.media_root):
+            self.assertEqual(ingest.detect_media_type("album"), "image")
+            self._write_media("album/title_live3.mp4")  # 缺同序号静态图，保留为独立视频
+            self.assertEqual(ingest.detect_media_type("album"), "video")
+            self._write_media("audio/track.m4a")
+            self.assertEqual(ingest.detect_media_type("audio"), "video")
+            self._write_media("audio/cover.png")
+            self.assertEqual(ingest.detect_media_type("audio"), "image")
+            self._write_media("clip/_thumb.jpg")
+            self._write_media("clip/film.webm")
+            self.assertEqual(ingest.detect_media_type("clip"), "video")
+
+        with mock.patch.object(compat_transcode.subprocess, "run", return_value=_make_ffprobe_proc("hevc")):
+            stats = compat_transcode.run_transcode(self.db_path, self.media_root, self.cache_dir, dry_run=True)
+        self.assertEqual([c["relpath"] for c in stats["dry_run_candidates"]], ["album/title_live3.mp4"])
+
+    def test_adaptive_rate_for_all_encoders(self):
+        for fields, expected in [
+            ({"bit_rate": "1500000", "avg_frame_rate": "30/1"}, ("1500000", "2250000", "3000000")),
+            ({"bit_rate": "8000000"}, ("4M", "6M", "8M")),
+            ({"bit_rate": "N/A", "avg_frame_rate": "0/0", "r_frame_rate": "30/1"},
+             ("1935360", "2903040", "3870720")),
+            ({"bit_rate": "0", "avg_frame_rate": "0/0"}, ("4M", "6M", "8M")),
+        ]:
+            with self.subTest(fields=fields):
+                proc = _make_ffprobe_proc("hevc", 720, 1280)
+                data = json.loads(proc.stdout)
+                data["streams"][0].update(fields)
+                proc.stdout = json.dumps(data)
+                with mock.patch.object(compat_transcode.subprocess, "run", return_value=proc):
+                    probe = compat_transcode.probe_video("film.mov")
+                for _, cmd in compat_transcode.build_ffmpeg_commands("film.mov", "out.mp4.part", probe):
+                    args = tuple(cmd[cmd.index(flag) + 1] for flag in ("-b:v", "-maxrate", "-bufsize"))
+                    self.assertEqual(args, expected)
+
+    def test_legacy_hevc_probe_refreshes_rate_once(self):
+        self._add_item(1, "clip")
+        _, st, key = self._write_media("clip/film.mp4")
+        old = {"video_codec": "hevc", "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        compat_transcode.save_state(self.cache_dir, {"probes": {key: old}, "failures": {}})
+        proc = _make_ffprobe_proc("hevc")
+        data = json.loads(proc.stdout)
+        data["streams"][0]["bit_rate"] = "1200000"
+        proc.stdout = json.dumps(data)
+        with mock.patch.object(compat_transcode.subprocess, "run", return_value=proc) as probe, \
+             mock.patch.object(compat_transcode, "transcode_video", return_value=(True, "qsv", "")) as encode:
+            # 模拟转码后未保留成片，下一轮应从 state 取码率。
+            for _ in range(2):
+                compat_transcode.run_transcode(self.db_path, self.media_root, self.cache_dir)
+            probe.assert_called_once()
+            self.assertEqual([call.args[2]["bit_rate"] for call in encode.call_args_list], [1200000, 1200000])
+
+    def test_prune_uses_whole_library_and_invalidates_state(self):
+        from pathlib import Path
+
+        self._add_item(1, "album", "image")
+        self._add_item(2, "clip")
+        self._write_media("album/1.jpg")
+        _, _, live = self._write_media("album/1.mov")
+        _, _, old = self._write_media("clip/film.mp4")
+        _, _, current = self._write_media("clip/film.mp4", b"replacement")
+        _, _, deleted = self._write_media("unreferenced/a.mp4")
+        records = {key: {} for key in (live, old, current, deleted)}
+        compat_transcode.save_state(self.cache_dir, {"probes": records, "failures": records})
+        cache = Path(self.cache_dir)
+        keep = [live + ".mp4", current + ".mp4", current + ".mp4.part", "notes.txt", "sub/old.mp4"]
+        stale = [old + ".mp4", old + ".mp4.part", deleted + ".mp4", deleted + ".part"]
+        (cache / "sub").mkdir()
+        (cache / "folder.mp4").mkdir()
+        for name in keep + stale:
+            (cache / name).write_bytes(b"test")
+        (cache / "link.mp4").symlink_to(cache / "notes.txt")
+        args = (self.db_path, self.media_root, self.cache_dir)
+        compat_transcode.run_transcode(*args, limit=0, dry_run=True)
+        self.assertTrue(all((cache / name).exists() for name in stale))
+        self.assertEqual(compat_transcode.load_state(self.cache_dir)["probes"], records)
+        compat_transcode.run_transcode(*args, item_id=2, limit=0)
+        self.assertTrue(all((cache / name).exists() for name in keep))
+        self.assertTrue((cache / "link.mp4").is_symlink())
+        self.assertTrue((cache / "folder.mp4").is_dir())
+        self.assertFalse(any((cache / name).exists() for name in stale))
+        state = compat_transcode.load_state(self.cache_dir)
+        for field in ("probes", "failures"):
+            self.assertEqual(set(state[field]), {current, live})
+
+    def test_prune_unlink_error_is_nonfatal(self):
+        os.makedirs(self.cache_dir)
+        with open(os.path.join(self.cache_dir, "orphan.mp4"), "wb") as f:
+            f.write(b"orphan")
+        with mock.patch.object(os, "unlink", side_effect=PermissionError), \
+             self.assertLogs(compat_transcode.log, level="WARNING"):
+            compat_transcode.run_transcode(self.db_path, self.media_root, self.cache_dir)
+
     def test_select_hevc_skip_h264_and_non_video(self):
         self._add_item(1, "xhs/2026-01-01/v1", "video")
         self._add_item(2, "xhs/2026-01-01/img1", "image")

@@ -40,6 +40,7 @@
 <nav class="tabbar">
   <a href="/" class="titem {% if active_tab == 'index' %}on{% endif %}"><span class="tic">{{ icon('browse') }}</span>浏览</a>
   <a href="/queue" class="titem {% if active_tab == 'queue' %}on{% endif %}"><span class="tic">{{ icon('queue') }}</span>队列</a>
+  <a href="/follows" class="titem {% if active_tab == 'follows' %}on{% endif %}"><span class="tic">{{ icon('star') }}</span>关注</a>
   <a href="/stats" class="titem {% if active_tab == 'stats' %}on{% endif %}"><span class="tic">{{ icon('stats') }}</span>统计</a>
   <a href="/?mode=manage" class="titem {% if active_tab == 'manage' %}on{% endif %}"><span class="tic">{{ icon('manage') }}</span>管理</a>
   <a href="/history" class="titem {% if active_tab == 'history' %}on{% endif %}"><span class="tic">{{ icon('history') }}</span>历史</a>

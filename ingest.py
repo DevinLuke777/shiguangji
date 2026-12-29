@@ -22,7 +22,7 @@ from config import DB_PATH, MEDIA_ROOT, LITE_PARSER_URL, BARK_URL, UA_MOBILE, UA
 from db import (get_conn, insert_item, get_item_by_url, get_item_by_fingerprint,
                 get_item_by_content_key, item_exists_by_path, is_path_referenced)
 from utils import (parse_xhs_meta, download_avatar_local, media_fingerprint,
-                   trash_duplicate, content_key_from_url)
+                   trash_duplicate, content_key_from_url, list_item_names, split_item_media)
 from logger import log
 
 
@@ -396,13 +396,15 @@ def bark_notify(row: dict) -> None:
 
 
 def detect_media_type(local_path: str) -> str:
-    """根据目录内容判断 media_type"""
-    full = os.path.join(MEDIA_ROOT, local_path)
+    """Live 配对短片归图集，独立视频优先，纯音频沿用 video 类别。"""
+    full = os.path.normpath(os.path.join(MEDIA_ROOT, local_path))
     if not os.path.isdir(full):
         return "image"
-    for f in os.listdir(full):
-        if f.lower().endswith((".mp4", ".mov", ".mkv", ".webm")):
-            return "video"
+    files = [f for f in list_item_names(full, MEDIA_ROOT) if os.path.isfile(os.path.join(full, f))]
+    images, videos, _ = split_item_media(files)
+    audio_exts = (".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".wma")
+    if videos or (not images and any(f.lower().endswith(audio_exts) for f in files)):
+        return "video"
     return "image"
 
 

@@ -10,21 +10,25 @@ import os
 import re
 import json
 import time
+import hashlib
 import threading
 import uuid
 import shutil
 import urllib.request
 from datetime import datetime
+from functools import lru_cache
 from urllib.parse import quote
 from flask import (
     Flask, render_template, request, abort, url_for,
     Response, redirect, jsonify, send_file
 )
 from config import (
-    DB_PATH, MEDIA_ROOT, COMPAT_CACHE_DIR, STATIC_DIR, ITEMS_PER_PAGE, VIDEO_EXT, IMAGE_EXT
+    DB_PATH, MEDIA_ROOT, COMPAT_CACHE_DIR, STATIC_DIR, ITEMS_PER_PAGE,
+    DOUYIN_BROWSER_URL,
 )
 from db import (
     init_db, migrate_db, ensure_indexes, query_items, get_item, get_item_by_url,
+    query_immersive_items, get_immersive_start_item, get_adjacent_items,
     delete_items_tx as db_delete_items_tx,
     get_platforms, get_authors, get_stats,
     toggle_favorite, is_favorite, favorite_ids,
@@ -34,8 +38,15 @@ from queue_manager import (
     load_queue, add_to_queue, retry_queue_item,
     clear_queue, clear_failed_items, cleanup_queue
 )
+from follows import (
+    ensure_follows_table, add_follow, list_follows, get_follow,
+    set_follow_enabled, set_follow_mode, delete_follow, check_follows, request_check,
+    COOKIE_EXPORT_TRIGGER, COOKIE_STATE,
+)
+import douyin_sync
+from compat_transcode import STATE_FILENAME, load_state
 from utils import (
-    list_item_files, safe_media_path, platform_label, AvatarCache,
+    list_item_files, split_item_media, safe_media_path, platform_label, AvatarCache,
     compat_cache_key, compat_cache_path, compat_relpath,
 )
 from health import compute_health
@@ -82,6 +93,7 @@ def ensure_db():
     init_db()       # 建表（若不存在）
     migrate_db()    # 旧库补列（必须在建新字段索引之前）
     ensure_indexes()  # 补建依赖新字段的索引
+    ensure_follows_table()
 
 
 # ─── 全局缓存控制 ──────────────────────────────────────
@@ -89,7 +101,7 @@ def ensure_db():
 def no_cache(resp):
     """页面禁缓存；头像/缩略图 1 小时缓存，其余媒体/静态文件 10 分钟缓存"""
     p = request.path
-    if p.startswith("/avatar/") or (p.startswith("/media/") and p.endswith("_thumb.jpg")):
+    if p.startswith("/avatar/") or p.startswith("/follow-avatar/") or (p.startswith("/media/") and p.endswith("_thumb.jpg")):
         resp.headers["Cache-Control"] = "public, max-age=3600"
     elif p.startswith("/media/") or p.startswith("/static/") or p.startswith("/download/"):
         resp.headers["Cache-Control"] = "public, max-age=600"
@@ -121,6 +133,7 @@ def apple_touch_icon():
 
 # ─── 列表页 ──────────────────────────────────────────
 _INDEX_KEYS = ("q", "platform", "author", "media", "sort", "mode", "fav")
+_IMMERSIVE_FILTER_KEYS = ("q", "platform", "author", "media", "sort", "fav")
 _INDEX_SORTS = {"created": "created", "posted": "posted", "post": "posted"}  # post 为旧链接别名
 _INDEX_MEDIA = ("image", "video")
 
@@ -149,6 +162,31 @@ def _index_url(state, **changes):
     return url_for("index", **params)
 
 
+def _immersive_filter_params(args):
+    """提取沉浸浏览白名单筛选参数（沿用 _index_state 白名单，不透传无关参数）"""
+    st = _index_state(args)
+    raw_sort = args.get("sort", "").strip()
+    params = {}
+    for k in ("q", "platform", "author", "media", "fav"):
+        if st[k]:
+            params[k] = st[k]
+    if raw_sort in _INDEX_SORTS:
+        params["sort"] = _INDEX_SORTS[raw_sort]
+    return params
+
+
+def _immersive_url(state, start=None):
+    """基于首页筛选状态构造沉浸浏览链接（仅透传白名单筛选参数）"""
+    params = {}
+    if start is not None:
+        params["start"] = start
+    for k in _IMMERSIVE_FILTER_KEYS:
+        v = state.get(k)
+        if v:
+            params[k] = v
+    return url_for("immersive_page", **params)
+
+
 @app.route("/")
 def index():
     state = _index_state(request.args)
@@ -173,25 +211,58 @@ def index():
     def index_url(**changes):
         return _index_url(state, **changes)
 
+    def immersive_url(start=None):
+        return _immersive_url(state, start=start)
+
     total_pages = (total + per_page - 1) // per_page
 
     return render_template("index.html",
         items=card_items,
         columns=[card_items[0::2], card_items[1::2]],
-        platforms=platforms, q=q, platform=plat,
+        platforms=platforms, q=q, platform=plat, media=media,
         total=total, author=author, sort=sort, mode=mode, fav=fav,
         page=page, per_page=per_page, total_pages=total_pages,
-        state=state, index_url=index_url,
+        state=state, index_url=index_url, immersive_url=immersive_url,
         url_no_plat=index_url(platform=""),
         url_created=index_url(sort="created"),
         url_posted=index_url(sort="posted"),
         url_fav_toggle=index_url(fav="" if fav else "1"),
+        url_media_video=index_url(media="" if media == "video" else "video"),
+        url_media_image=index_url(media="" if media == "image" else "image"),
         url_prev=index_url(page=page - 1) if page > 1 else "",
         url_next=index_url(page=page + 1) if page < total_pages else "",
         url_cancel_search=index_url(q=""),
         url_exit_manage=index_url(mode="", page=page),
         active_tab="manage" if mode == "manage" else "index",
     )
+
+
+@lru_cache(maxsize=1)
+def _compat_probes(cache_dir, inode, mtime_ns, size):
+    # 转码器原子替换 state.json，按文件版本复用解析结果，避免翻页时反复读整份状态。
+    return load_state(cache_dir)["probes"]
+
+
+def _is_hevc_source(relpath):
+    """只认当前源文件的探测结果，页面请求不启动 ffprobe。"""
+    try:
+        full = safe_media_path(relpath)
+        st = os.stat(full)
+        key = compat_cache_key(compat_relpath(full), st.st_size, st.st_mtime_ns)
+        cached = compat_cache_path(key)
+        cache_dir = os.path.dirname(cached)
+        try:
+            meta = os.stat(os.path.join(cache_dir, STATE_FILENAME))
+            probes = _compat_probes(cache_dir, meta.st_ino, meta.st_mtime_ns, meta.st_size)
+            probe = probes.get(key)
+            if isinstance(probe, dict) and probe.get("video_codec"):
+                return str(probe["video_codec"]).lower() == "hevc"
+        except OSError:
+            pass
+        # 只有 HEVC 会生成兼容文件，状态丢失时仍能使用同 key 的现有非空缓存。
+        return os.path.isfile(cached) and os.path.getsize(cached) > 0
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 # ─── 详情页 ──────────────────────────────────────────
@@ -201,7 +272,15 @@ def detail(item_id):
     if not it:
         abort(404)
     files = list_item_files(it.get("local_path", ""))
-    html = render_template("detail.html", it=it, files=files, fav=is_favorite(item_id))
+    images, videos, lives = split_item_media(files)
+    hevc_files = {f for f in (*videos, *lives) if _is_hevc_source(f)}
+    prev_item, next_item = get_adjacent_items(item_id)
+    html = render_template(
+        "detail.html", it=it, fav=is_favorite(item_id), hevc_files=hevc_files,
+        images=images, videos=videos, lives=lives,
+        live_by_image={image: video for video, image in lives.items()},
+        prev_item=prev_item, next_item=next_item,
+    )
     if request.method == "GET":
         try:
             record_view(item_id)
@@ -249,19 +328,9 @@ def _get_latest_item():
 
 
 def _immersive_media_list(it):
-    """按 detail 页同规则构建媒体列表：先独立视频（带 /compat/ 回退地址）再图片，排除同名 Live 图短片"""
+    """首屏和相邻条目共用详情页的配对规则，只展示独立视频与图片。"""
     files = list_item_files(it.get("local_path") or "")
-    imgs = []
-    img_stems = set()
-    for f in files:
-        if f.lower().endswith(IMAGE_EXT):
-            imgs.append(f)
-            img_stems.add(f.rsplit(".", 1)[0])
-
-    vids = []
-    for f in files:
-        if f.lower().endswith(VIDEO_EXT) and f.rsplit(".", 1)[0] not in img_stems:
-            vids.append(f)
+    imgs, vids, _ = split_item_media(files)
 
     media_list = []
     for f in vids:
@@ -269,6 +338,7 @@ def _immersive_media_list(it):
             "type": "video",
             "url": url_for("media", relpath=f),
             "compat_url": url_for("compat", relpath=f),
+            "is_hevc": _is_hevc_source(f),
         })
     for f in imgs:
         media_list.append({
@@ -311,24 +381,34 @@ def _serialize_immersive_items(rows):
 
 @app.route("/immersive")
 def immersive_page():
-    """沉浸式整屏浏览页：从 ?start=<item_id> 开始，缺省或无效回退最新一条，空库安全"""
+    """沉浸式整屏浏览页：从 ?start=<item_id> 开始，支持沿首页筛选+排序流浏览，空库安全"""
+    filters = _immersive_filter_params(request.args)
     start_raw = request.args.get("start", "").strip()
     start_id = _parse_strict_int(start_raw) if start_raw else None
-    target = get_item(start_id) if (start_id is not None and start_id > 0) else None
-    if target is None:
-        target = _get_latest_item()
+    target = get_immersive_start_item(
+        start_id=start_id,
+        q=filters.get("q", ""),
+        platform=filters.get("platform", ""),
+        author=filters.get("author", ""),
+        media=filters.get("media", ""),
+        sort=filters.get("sort", ""),
+        fav_only=(filters.get("fav") == "1"),
+    )
     initial_items = _serialize_immersive_items([target]) if target else []
     initial_item = initial_items[0] if initial_items else None
+    exit_url = url_for("index", **filters) if filters else "/"
     return render_template(
         "immersive.html",
         initial_item=initial_item,
         initial_items=initial_items,
+        filter_params=filters,
+        exit_url=exit_url,
     )
 
 
 @app.route("/api/immersive/items")
 def api_immersive_items():
-    """沉浸浏览相邻条目流：按 id 倒序时间线，next 取更旧(id<anchor)，prev 取更新(id>anchor)"""
+    """沉浸浏览相邻条目流：支持沿首页筛选+排序流取相邻条目；无筛选排序参数时按 id 倒序"""
     dir_raw = request.args.get("dir")
     if dir_raw is None or not dir_raw.strip():
         direction = "next"
@@ -346,38 +426,31 @@ def api_immersive_items():
             return jsonify({"ok": False, "msg": "limit 参数非法", "items": []}), 400
         limit = min(parsed_limit, _IMMERSIVE_MAX_LIMIT)
 
+    filters = _immersive_filter_params(request.args)
+    filter_kwargs = dict(
+        q=filters.get("q", ""),
+        platform=filters.get("platform", ""),
+        author=filters.get("author", ""),
+        media=filters.get("media", ""),
+        sort=filters.get("sort", ""),
+        fav_only=(filters.get("fav") == "1"),
+    )
+
     if "anchor" not in request.args:
-        conn = get_conn()
-        try:
-            rows = conn.execute(
-                "SELECT * FROM items ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        finally:
-            conn.close()
-        return jsonify({"items": _serialize_immersive_items(rows)})
+        rows = query_immersive_items(
+            anchor_id=None, direction="next", limit=limit, **filter_kwargs
+        )
+        return jsonify({"items": _serialize_immersive_items(rows or [])})
 
     anchor_id = _parse_strict_int(request.args.get("anchor"))
     if anchor_id is None or anchor_id <= 0:
         return jsonify({"ok": False, "msg": "anchor 参数非法", "items": []}), 400
 
-    conn = get_conn()
-    try:
-        exists = conn.execute("SELECT 1 FROM items WHERE id=?", (anchor_id,)).fetchone()
-        if not exists:
-            return jsonify({"ok": False, "msg": "anchor 不存在", "items": []}), 404
-        if direction == "next":
-            rows = conn.execute(
-                "SELECT * FROM items WHERE id < ? ORDER BY id DESC LIMIT ?",
-                (anchor_id, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM items WHERE id > ? ORDER BY id ASC LIMIT ?",
-                (anchor_id, limit),
-            ).fetchall()
-    finally:
-        conn.close()
+    rows = query_immersive_items(
+        anchor_id=anchor_id, direction=direction, limit=limit, **filter_kwargs
+    )
+    if rows is None:
+        return jsonify({"ok": False, "msg": "anchor 不存在", "items": []}), 404
 
     return jsonify({"items": _serialize_immersive_items(rows)})
 
@@ -406,6 +479,19 @@ def history_page():
     for it in items:
         it["thumb_path"] = _history_thumb(it)
     return render_template("history.html", items=items, active_tab="history")
+
+
+@app.route("/api/view/<int:item_id>", methods=["POST"])
+def api_view(item_id):
+    """记录条目浏览历史（仅 POST，避免 GET 被浏览器预取）"""
+    if not get_item(item_id):
+        return jsonify({"ok": False, "msg": "条目不存在"}), 404
+    try:
+        record_view(item_id)
+    except Exception as e:
+        log.warning(f"记录浏览历史失败 {item_id}: {e}")
+        return jsonify({"ok": False, "msg": "记录浏览历史失败"}), 500
+    return jsonify({"ok": True})
 
 
 @app.route("/api/fav/<int:item_id>", methods=["POST"])
@@ -463,6 +549,114 @@ def avatar(item_id):
             return Response(data, content_type="image/jpeg")
         except Exception:
             abort(404)
+
+
+def _write_follow_avatar_atomic(
+    avatars_dir: str,
+    target_path: str,
+    data: bytes,
+    cleanup_prefix: str = "",
+) -> bool:
+    """将关注头像原子写入磁盘，成功后清理同一 fid 的旧 URL 哈希文件；写盘失败只忽略返回 False。"""
+    tmp_path = ""
+    try:
+        os.makedirs(avatars_dir, exist_ok=True)
+        target_name = os.path.basename(target_path)
+        tmp_path = os.path.join(
+            avatars_dir,
+            f".{target_name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp",
+        )
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+        os.replace(tmp_path, target_path)
+        tmp_path = ""
+        if cleanup_prefix:
+            try:
+                for name in os.listdir(avatars_dir):
+                    if (
+                        name != target_name
+                        and name.startswith(cleanup_prefix)
+                        and name.endswith(".jpg")
+                    ):
+                        try:
+                            os.remove(os.path.join(avatars_dir, name))
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return True
+    except OSError as e:
+        log.warning(f"关注头像落盘失败 {target_path}: {e}")
+        if tmp_path:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+        return False
+
+
+@app.route("/follow-avatar/<int:fid>")
+def follow_avatar(fid):
+    f = get_follow(fid)
+    url = (f.get("avatar") or "").strip() if f else ""
+    if url.startswith("//"):
+        url = "https:" + url
+    if not url or not url.startswith(("http://", "https://")):
+        abort(404)
+
+    avatars_dir = os.path.join(os.path.dirname(os.path.abspath(str(DB_PATH))), "avatars")
+    url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    local_avatar = os.path.join(avatars_dir, f"follow_{fid}_{url_hash}.jpg")
+    try:
+        if os.path.isfile(local_avatar) and os.path.getsize(local_avatar) > 0:
+            return send_file(local_avatar)
+    except OSError:
+        pass
+
+    cached = _avatar_cache.get(url)
+    if cached:
+        _write_follow_avatar_atomic(
+            avatars_dir, local_avatar, cached, cleanup_prefix=f"follow_{fid}_"
+        )
+        return Response(cached, content_type="image/jpeg")
+
+    referer = "https://weibo.com/"
+    if "xhscdn" in url:
+        referer = "https://www.xiaohongshu.com/"
+    elif "douyinpic" in url or "douyin" in url:
+        referer = "https://www.douyin.com/"
+    elif "twimg" in url:
+        referer = "https://x.com/"
+    elif "tiktokcdn" in url:
+        referer = "https://www.tiktok.com/"
+
+    data = None
+    for headers in (
+        {
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148 Safari/604.1",
+            "Referer": referer,
+        },
+        {"User-Agent": "Mozilla/5.0"},
+    ):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            raw = urllib.request.urlopen(req, timeout=10).read()
+            if raw and len(raw) <= 2000000:
+                data = raw
+                break
+        except Exception:
+            continue
+
+    if not data:
+        abort(404)
+
+    if not _write_follow_avatar_atomic(
+        avatars_dir, local_avatar, data, cleanup_prefix=f"follow_{fid}_"
+    ):
+        _avatar_cache.set(url, data)
+    return Response(data, content_type="image/jpeg")
 
 
 # ─── 媒体文件服务 ──────────────────────────────────────
@@ -788,6 +982,236 @@ def queue_status():
     fail_count = sum(1 for it in q if it.get("status") == "failed")
     _, total = query_items(per_page=1)
     return render_template("queue.html", q=q, total=total, fail_count=fail_count, active_tab="queue")
+
+
+# ─── 关注 ──────────────────────────────────────────
+@app.route("/follows")
+def follows_page():
+    return render_template("follows.html", follows=list_follows(), active_tab="follows")
+
+
+@app.route("/follows/add", methods=["POST"])
+def follows_add():
+    raw_url = request.form.get("url", "").strip()
+    mode = request.form.get("mode", "recent20").strip() or "recent20"
+    try:
+        add_follow(raw_url, mode=mode)
+    except ValueError as e:
+        return redirect(url_for("follows_page", err=str(e)))
+    except Exception as e:
+        log.warning(f"添加关注失败: {e}")
+        return redirect(url_for("follows_page", err=f"添加失败: {e}"))
+    return redirect(url_for("follows_page"))
+
+
+@app.route("/follows/<int:fid>/mode", methods=["POST"])
+def follows_set_mode(fid):
+    mode = (request.form.get("mode") or "").strip()
+    try:
+        ok = set_follow_mode(fid, mode)
+    except ValueError as e:
+        return redirect(url_for("follows_page", err=str(e)))
+    except Exception as e:
+        log.warning(f"修改关注模式失败: {e}")
+        return redirect(url_for("follows_page", err=f"修改失败: {e}"))
+    if not ok:
+        return redirect(url_for("follows_page", err="关注记录不存在"))
+    return redirect(url_for("follows_page"))
+
+
+@app.route("/follows/<int:fid>/toggle", methods=["POST"])
+def follows_toggle(fid):
+    item = get_follow(fid)
+    if item is not None:
+        set_follow_enabled(fid, not bool(item["enabled"]))
+    return redirect(url_for("follows_page"))
+
+
+@app.route("/follows/<int:fid>/delete", methods=["POST"])
+def follows_delete(fid):
+    delete_follow(fid)
+    return redirect(url_for("follows_page"))
+
+
+@app.route("/follows/check-now", methods=["POST"])
+def follows_check_now():
+    # 网页跑在容器里（没有 playwright），只写触发文件；宿主机每 5 分钟的 timer 读到后强制检查
+    request_check()
+    return redirect(url_for("follows_page", msg="requested"))
+
+
+@app.route("/api/follows")
+def api_follows():
+    return jsonify(list_follows())
+
+
+# ─── 抖音同步 ──────────────────────────────────────────
+_douyin_sync_lock = threading.Lock()
+_DOUYIN_DEV_WORD_RE = re.compile(
+    r"(?:cookie|sessionid|token|traceback|exception|error|timeout|timed\s*out|status_code|http|url|errno|ssl|json|playwright|[a-z]{3,})",
+    re.IGNORECASE,
+)
+
+
+def _friendly_douyin_detail(raw, *, ok=None, kind="cookie"):
+    """将内部状态说明转为非技术用户可读的友好中文，过滤英文与开发术语。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    low = text.lower()
+    if "超时" in text or "timeout" in low or "timed out" in low:
+        return "处理超时，请稍后再试" if kind == "cookie" else "连接超时，请稍后再试"
+    if "sessionid" in low or "扫码" in text or "登录" in text:
+        if "缺少" in text or "未检测" in text or "missing" in low:
+            return "未检测到登录信息，请先在浏览器扫码登录"
+        if "过期" in text or "无效" in text or "失效" in text or "expired" in low or "invalid" in low:
+            return "登录已过期，请重新扫码"
+    if "cookie" in low:
+        if "过期" in text or "无效" in text or "失效" in text or "空响应" in text or "expired" in low or "invalid" in low:
+            return "登录已过期，请重新扫码"
+        return "登录状态异常，请重新扫码"
+    if (
+        ok is False
+        and (
+            "导出失败" in text
+            or "导出异常" in text
+            or "退出码" in text
+            or "接口错误" in text
+            or "接口返回" in text
+            or _DOUYIN_DEV_WORD_RE.search(text)
+        )
+    ):
+        return "保存登录失败，请重新扫码后再试" if kind == "cookie" else "同步失败，请稍后重试或重新扫码"
+    if _DOUYIN_DEV_WORD_RE.search(text) or "导出" in text or "宿主机" in text:
+        if ok is True:
+            return "已完成"
+        return "保存登录失败，请重新扫码后再试" if kind == "cookie" else "同步失败，请稍后重试或重新扫码"
+    return text
+
+
+def _get_douyin_cookie_status():
+    """读取抖音登录凭证文件与导出状态（仅读本地文件，不发起网络请求）"""
+    state = {}
+    try:
+        if os.path.isfile(COOKIE_STATE):
+            with open(COOKIE_STATE, "r", encoding="utf-8") as f:
+                parsed = json.load(f)
+                if isinstance(parsed, dict):
+                    state = parsed
+    except Exception:
+        state = {}
+
+    cookie_path = douyin_sync._resolve_cookie_file()
+    exists = os.path.isfile(cookie_path)
+    raw = ""
+    if exists:
+        try:
+            with open(cookie_path, "r", encoding="utf-8", errors="ignore") as f:
+                raw = f.read().replace("\r", "").replace("\n", "").strip()
+        except OSError:
+            raw = ""
+    has_sid = douyin_sync.has_sessionid(raw) if raw else False
+
+    if not exists or not raw:
+        status = "missing"
+        status_text = "未登录"
+    elif not has_sid:
+        status = "expired"
+        status_text = "已过期，需要重新扫码"
+    else:
+        status = "ok"
+        status_text = "正常"
+
+    detail = _friendly_douyin_detail(
+        state.get("detail") or "",
+        ok=state.get("ok"),
+        kind="cookie",
+    )
+
+    return {
+        "exists": exists,
+        "has_sessionid": has_sid,
+        "status": status,
+        "status_text": status_text,
+        "at": state.get("at") or "",
+        "ok": state.get("ok"),
+        "detail": detail,
+        "export_pending": os.path.exists(COOKIE_EXPORT_TRIGGER),
+    }
+
+
+def _get_douyin_sync_state():
+    """读取抖音同步状态并转为友好中文说明（不改变接口字段结构）"""
+    raw_state = douyin_sync.read_state()
+    out = {}
+    for kind, entry in raw_state.items():
+        if isinstance(entry, dict):
+            item = dict(entry)
+            item["detail"] = _friendly_douyin_detail(
+                item.get("detail") or "",
+                ok=item.get("ok"),
+                kind="sync",
+            )
+            out[kind] = item
+        else:
+            out[kind] = entry
+    return out
+
+
+def _run_douyin_sync_bg(kind):
+    if not _douyin_sync_lock.acquire(blocking=False):
+        return
+    try:
+        douyin_sync.sync(kind)
+    except Exception as e:
+        log.warning(f"抖音同步后台任务异常 [{kind}]: {e}")
+    finally:
+        _douyin_sync_lock.release()
+
+
+@app.route("/douyin")
+def douyin_page():
+    cookie = _get_douyin_cookie_status()
+    sync_state = _get_douyin_sync_state()
+    msg = request.args.get("msg", "").strip()
+    return render_template(
+        "douyin.html",
+        cookie=cookie,
+        sync_state=sync_state,
+        sync_running=_douyin_sync_lock.locked(),
+        msg=msg,
+        douyin_browser_url=DOUYIN_BROWSER_URL,
+        active_tab="follows",
+    )
+
+
+@app.route("/douyin/export", methods=["POST"])
+def douyin_export():
+    try:
+        with open(COOKIE_EXPORT_TRIGGER, "w", encoding="utf-8") as f:
+            f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    except OSError as e:
+        log.warning(f"写入抖音 Cookie 导出触发文件失败: {e}")
+    return redirect(url_for("douyin_page", msg="cookie_requested"))
+
+
+@app.route("/douyin/sync/<kind>", methods=["POST"])
+def douyin_sync_trigger(kind):
+    if kind not in ("collect", "like"):
+        abort(404)
+    if not _douyin_sync_lock.locked():
+        t = threading.Thread(target=_run_douyin_sync_bg, args=(kind,), daemon=True)
+        t.start()
+    return redirect(url_for("douyin_page", msg="syncing"))
+
+
+@app.route("/api/douyin/status")
+def api_douyin_status():
+    return jsonify({
+        "cookie": _get_douyin_cookie_status(),
+        "sync": _get_douyin_sync_state(),
+        "syncing": _douyin_sync_lock.locked(),
+    })
 
 
 # ─── 统计 ──────────────────────────────────────────
